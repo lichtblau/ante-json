@@ -1,0 +1,130 @@
+// Corpus plumbing — TEST-ONLY (`Local.Tests.*`; the firewall in run.sh keeps `src/Json/**` and
+// `src/Util/**` from ever importing this).
+//
+// This module owns the *file-reading* half of the shim, and that split is deliberate: the library
+// itself never does I/O. It takes a `ByteSlice` and gives back a DOM, which is what makes it
+// liftable. Reading bytes off disk is a test concern, so it lives here.
+//
+// `jsn_read_file` exists at all because the corpus is binary: JSONTestSuite's files contain
+// invalid UTF-8, UTF-16 with BOMs, lone surrogates and NUL bytes, and Ante has no `\x` string
+// escapes — so corpus data can never be a string literal. It has to come off disk as raw bytes.
+// That is also exactly the shape the parser wants (`ByteSlice`), so nothing is wasted.
+
+import Std.C.malloc, free, memcpy
+import Std.Vec.Vec, empty, push, len   // types AND methods come in by name (JSON_PLAN §10)
+import Local.Util.Bytes.ByteSlice, byteslice, bs_from_string, bs_len, bs_get
+
+export
+    CorpusFile, copy_corpusfile, corpus_load, corpus_free, corpus_bytes,
+    corpus_ok, corpus_len, corpus_byte, corpus_lines, corpus_write, line_ref, line_string,
+    is_y_file
+
+// --- the shim's C API (src/Json/rust) --------------------------------------------------------
+jsn_read_file  = extern "jsn_read_file":  fn (Ptr U8) Usz (Ptr Usz) -> Ptr U8
+jsn_buf_free   = extern "jsn_buf_free":   fn (Ptr U8) Usz -> Unit
+jsn_write_file = extern "jsn_write_file": fn (Ptr U8) Usz (Ptr U8) Usz -> I32
+
+// A Copy struct of plain fields (JSON_PLAN §10 — sum types fight `match`). `ok` is false when the
+// file could not be read at all, which is distinct from an empty file (`ok`, len 0).
+type CorpusFile =
+    data: Ptr U8
+    len: Usz
+    ok: Bool
+
+impl copy_corpusfile: Copy CorpusFile with (.*) = deref
+
+/// Read a whole file into a fresh buffer. Free it with `corpus_free` — there is no drop glue in
+/// this compiler, and the ASan lane runs with leak detection ON.
+corpus_load (path: ref String): CorpusFile =
+    p = bs_from_string path
+    len_out: Ptr Usz = malloc 8usz
+    ptr_store len_out 0usz
+    buf = jsn_read_file p.data p.len len_out
+    n = deref_ptr len_out
+    free len_out
+    if (Usz buf) == 0usz then CorpusFile buf 0usz false
+    else CorpusFile buf n true
+
+corpus_free (f: ref CorpusFile): Unit =
+    if f.ok then jsn_buf_free f.data f.len
+
+/// The file as the parser's input type — zero-copy, byte-indexed.
+corpus_bytes (f: ref CorpusFile): ByteSlice = byteslice f.data f.len
+
+corpus_ok (f: ref CorpusFile): Bool = f.ok
+corpus_len (f: ref CorpusFile): Usz = f.len
+
+/// Byte at `i` as an I32 in 0..255. Caller guarantees `i < len`.
+corpus_byte (f: ref CorpusFile) (i: Usz): I32 =
+    b = corpus_bytes f
+    bs_get (ref b) i
+
+/// The bytes [start, end) as an owned String.
+line_string (b: ref ByteSlice) (start: Usz) (end: Usz): String =
+    n = end - start
+    buf: Ptr Char = malloc n
+    memcpy (transmute buf) (offset b.data start) n
+    String.from_parts buf (U32 n)
+
+/// Write `data` to `path` (truncating). True on success.
+///
+/// The mirror of `corpus_load`, and it exists for the same reason: J1's differential lane has to
+/// hand a million *random byte strings* — invalid UTF-8, NULs and all — to the Rust oracle. They
+/// cannot go through a pipe of text or an Ante string literal, so they go through a file, in one
+/// batch, which also keeps the lane at two process spawns rather than two million.
+corpus_write (path: ref String) (data: ref Vec U8): Bool =
+    p = bs_from_string path
+    (jsn_write_file p.data p.len data.data data.len) == 1
+
+/// Borrow one line without moving it out of the Vec.
+line_ref (v: ref Vec String) (i: Usz): ref String = transmute (offset v.data i)
+
+/// Is this manifest path one of JSONTestSuite's *known-valid* documents (`.../y_*.json`)?
+///
+/// Two lanes need the y_ subset and need it to mean the same thing in both: J5 re-serializes every
+/// y_ file and asks the oracle whether the output still means what the original meant, and J7's
+/// fuzz mutator seeds its whitespace and token-swap mutations from them (the mutations that need
+/// something *valid* to start from). Only JSONTestSuite names files `<class>_*.json`, so matching
+/// the basename and the extension together is exact.
+is_y_file (path: ref String): Bool =
+    b = bs_from_string path
+    n = bs_len (ref b)
+    if n < 8usz then return false
+    var start = 0usz
+    var i = 0usz
+    while i < n do
+        if bs_get (ref b) i == 47 then start := i + 1usz               // '/'
+        i += 1usz
+    if start + 2usz >= n then return false
+    bs_get (ref b) start == 121                                        // 'y'
+        and bs_get (ref b) (start + 1usz) == 95                        // '_'
+        and bs_get (ref b) (n - 5usz) == 46                            // ".json"
+        and bs_get (ref b) (n - 4usz) == 106
+        and bs_get (ref b) (n - 3usz) == 115
+        and bs_get (ref b) (n - 2usz) == 111
+        and bs_get (ref b) (n - 1usz) == 110
+
+/// Read a whole text file as one String per line — the corpus manifest that run.sh writes
+/// (`find tests/corpus -type f | sort`), the UTF-8 expectations sidecar, `numbers.txt` in J4.
+/// Empty vec if the file is missing; the caller reports that as a failure.
+///
+/// Split on byte 10 by hand rather than through `Std.String.split`: these are byte-oriented files,
+/// and a hand-rolled split keeps this honest about a trailing newline (no empty final entry).
+corpus_lines (path: ref String): Vec String =
+    var out: Vec String = Vec.empty ()
+    f = corpus_load path
+    if not (corpus_ok (ref f)) then return out
+
+    b = corpus_bytes (ref f)
+    n = bs_len (ref b)
+    var start = 0usz
+    var i = 0usz
+    while i < n do
+        if bs_get (ref b) i == 10 then
+            if i > start then out.push (line_string (ref b) start i)
+            start := i + 1usz
+        i += 1usz
+    if n > start then out.push (line_string (ref b) start n)
+
+    corpus_free (ref f)
+    out

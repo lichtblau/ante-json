@@ -1,0 +1,483 @@
+// J3 — the parser. TEST-ONLY (`Local.Tests.*`).
+//
+// Two lanes, and they answer different questions.
+//
+// **JSONTestSuite** answers "does it accept and reject the right documents?" — 95 y_ files that
+// must parse and 188 n_ files that must not, including the whitespace impostors, the unmatched
+// surrogates, the UTF-8 garbage, and the two stack bombs whose entire purpose is to segfault a
+// naive parser. This is the lane that says the *grammar* is right.
+//
+// **Error-offset vectors** answer "and does it say where?" — a rejection at the wrong byte is a
+// rejection nobody can act on. The suite cannot check this (it only records accept/reject), so the
+// offsets are pinned by hand here, and they are what makes a parse error a diagnostic rather than
+// a shrug.
+//
+// Values are NOT asserted yet: numbers are stubbed to f64 0.0 until J4, so a y_ file is only
+// checked for acceptance. J5 adds the round trip.
+
+import Std.Vec.Vec, empty, push, len, drop_vec
+import Std.String.eq_string
+import Local.Tests.Runner.TestReport, check, check_i32, check_usz, check_cases, section
+import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
+    line_ref, line_string, corpus_write
+import Local.Tests.Text.push_ascii_byte, push_string, push_decimal, parse_u64_range, field_end
+import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, json_err, err_kind, err_offset,
+    ek_none, ek_utf8, ek_bom, ek_unexpected_byte, ek_unexpected_eof, ek_bad_escape,
+    ek_lone_surrogate, ek_control_char, ek_bad_number, ek_number_range, ek_depth, ek_trailing,
+    ek_dup_key,
+    jd_tag, jd_arr_len, jd_obj_len, jt_arr, jt_obj, jt_str, jd_str, jd_arr_get
+import Local.Json.Parse.ParseOpts, copy_parseopts, parse_opts_default, parse_opts, jd_parse
+import Local.Util.Bytes.ByteSlice, byteslice, bs_from_string, bs_len, bs_get
+
+export parse_suite, parse_file_verdict, parse_corpus_verdicts
+
+// --- driving the parser -----------------------------------------------------------------------
+
+/// Parse and report only the error (kind `ek_none` when it parsed).
+///
+/// The successful document is freed **explicitly**. Auto-drop does not reach it: a binding produced
+/// by *destructuring a tuple in a match arm* is not registered as an owned local, so the compiler
+/// never synthesizes its drop and it leaks in silence. (ASan found this — the error paths were
+/// clean, because there `d` really is a local in `jd_parse`, and only the *successful* parses
+/// leaked. AGENTS.md.)
+parse_err (b: ByteSlice) (opts: ParseOpts): JsonErr =
+    match jd_parse b opts
+    | Ok (d, _root) ->
+        jd_free d
+        json_err (ek_none ()) 0usz
+    | Error e -> e
+
+/// Did it parse? Used by the corpus lane and by `main.an`'s `parse-one` mode.
+parse_file_verdict (b: ByteSlice) (opts: ParseOpts): Bool =
+    err_kind (ref (parse_err b opts)) == ek_none ()
+
+// --- JSONTestSuite ----------------------------------------------------------------------------
+
+/// The class of a corpus file, from its name: 'y' must parse, 'n' must not, 'i' is
+/// implementation-defined (J4 pins those against a checked-in expectations file). Everything else
+/// in the manifest — the UTF-8 corpus, hello.bin, numbers.txt — is not a JSON case at all.
+///
+/// Matching on the basename rather than the directory: only JSONTestSuite's files are named
+/// `<class>_*.json`, so the two conditions together are exact.
+suite_class (path: ref String): I32 =
+    b = bs_from_string path
+    n = bs_len (ref b)
+    if n < 7usz then return 0
+
+    // .json ?
+    if not (ends_with_json (ref b) n) then return 0
+
+    start = basename_start (ref b) n
+    if start + 2usz >= n then return 0
+    c0 = bs_get (ref b) start
+    c1 = bs_get (ref b) (start + 1usz)
+    if c1 != 95 then return 0                       // '_'
+    if c0 == 121 or c0 == 110 or c0 == 105 then c0  // 'y' | 'n' | 'i'
+    else 0
+
+/// One past the last '/'.
+basename_start (b: ref ByteSlice) (n: Usz): Usz =
+    var i = n
+    while i > 0usz do
+        i -= 1usz
+        if bs_get b i == 47 then return i + 1usz   // '/'
+    0usz
+
+ends_with_json (b: ref ByteSlice) (n: Usz): Bool =
+    n >= 5usz
+        and bs_get b (n - 5usz) == 46            // '.'
+        and bs_get b (n - 4usz) == 106           // 'j'
+        and bs_get b (n - 3usz) == 115           // 's'
+        and bs_get b (n - 2usz) == 111           // 'o'
+        and bs_get b (n - 1usz) == 110           // 'n'
+
+/// Walk the whole corpus manifest: every y_ must parse, every n_ must reject. The i_ files are
+/// parsed too — their verdict is not asserted until J4, but parsing them here is what puts them
+/// through the ASan lane, which is the point of replaying the *entire* corpus.
+suite_gate (r: mut TestReport): Unit =
+    section "JSONTestSuite — 95 y_ accept, 188 n_ reject"
+    var lines = corpus_lines (ref "tests/corpus.manifest")
+    check r "manifest loaded" (lines.len () > 0usz)
+
+    var y_bad = 0
+    var y_total = 0
+    var n_bad = 0
+    var n_total = 0
+    var i_total = 0
+
+    var idx = 0usz
+    while idx < lines.len () do
+        path = line_ref (ref lines) idx
+        cls = suite_class path
+        if cls != 0 then
+            f = corpus_load path
+            if not (corpus_ok (ref f)) then
+                println "        FAIL cannot read a corpus file"
+            else
+                e = parse_err (corpus_bytes (ref f)) (parse_opts_default ())
+                accepted = err_kind (ref e) == ek_none ()
+
+                // y_
+                if cls == 121 then
+                    y_total += 1
+                    if not accepted then
+                        y_bad += 1
+                        if y_bad <= 8 then
+                            k = err_kind (ref e)
+                            print "        FAIL (y_ must parse, kind ${k}) "
+                            println path
+                // n_
+                else if cls == 110 then
+                    n_total += 1
+                    if accepted then
+                        n_bad += 1
+                        if n_bad <= 8 then
+                            print "        FAIL (n_ must reject) "
+                            println path
+                else
+                    i_total += 1                    // i_: parsed for ASan, verdict pinned in J4
+
+                corpus_free (ref f)
+        idx += 1usz
+
+    check_cases r "every y_ file parses" y_bad y_total
+    check_cases r "every n_ file rejects" n_bad n_total
+    // The i_ verdicts are pinned one by one, next lane. Counting them here is what makes that lane
+    // honest: a new i_ file in the suite has to break one of these two, not slip past both.
+    check_i32 r "all 35 i_ files are accounted for" i_total 35
+    Drop.drop (mut lines)
+
+// --- the i_ files: our decisions, checked in (J4 Task 4) -----------------------------------------
+
+/// `tests/expectations_i.txt` — one row per i_ file: `<file>TAB<verdict>TAB<kind>TAB<offset>`.
+///
+/// RFC 8259 leaves these 35 cases to the implementation, so the suite records no verdict and we
+/// have to have one. Every row falls out of a decision the plan already made (D2/D4 for numbers,
+/// D5/D6 for encodings and surrogates, D9 for the BOM, max_depth for the nesting), the file says
+/// which, and this lane holds us to it. It is the reason a future change to any of those decisions
+/// cannot land quietly: it lands as a diff here.
+suite_expectations_i (r: mut TestReport): Unit =
+    section "the i_ files — 35 verdicts, pinned by tests/expectations_i.txt"
+    var lines = corpus_lines (ref "tests/expectations_i.txt")
+    check r "expectations_i.txt loaded" (lines.len () > 0usz)
+
+    var bad = 0
+    var total = 0
+    var idx = 0usz
+    while idx < lines.len () do
+        line = line_ref (ref lines) idx
+        b = bs_from_string line
+        n = bs_len (ref b)
+        // '#' opens a comment line; the file's trailing newline leaves one empty line.
+        if n > 0usz and bs_get (ref b) 0usz != 35 then
+            total += 1
+            if not (check_expect_row r (ref b) n) then bad += 1
+        idx += 1usz
+
+    check_cases r "every i_ file matches its pinned verdict, kind and offset" bad total
+    check_i32 r "and all 35 are pinned" total 35
+    Drop.drop (mut lines)
+
+check_expect_row (r: mut TestReport) (b: ref ByteSlice) (n: Usz): Bool =
+    t1 = field_end b 0usz 9                     // TAB
+    t2 = field_end b (t1 + 1usz) 9
+    t3 = field_end b (t2 + 1usz) 9
+
+    var path = line_string b 0usz t1
+    var full = suite_path (ref path)
+    want_accept = bs_get b (t1 + 1usz) == 65    // 'A' of ACCEPT (vs 'R' of REJECT)
+    var want_kind_name = line_string b (t2 + 1usz) t3
+
+    f = corpus_load (ref full)
+    if not (corpus_ok (ref f)) then
+        check r "corpus file exists" false
+        print "        cannot read "
+        println full
+        Drop.drop (mut path)
+        Drop.drop (mut full)
+        Drop.drop (mut want_kind_name)
+        return false
+
+    e = parse_err (corpus_bytes (ref f)) (parse_opts_default ())
+    corpus_free (ref f)
+    got_kind = err_kind (ref e)
+    got_off = err_offset (ref e)
+
+    ok =
+        if want_accept then got_kind == ek_none ()
+        else got_kind == kind_code (ref want_kind_name)
+            and U64 got_off == parse_u64_range b (t3 + 1usz) n
+
+    if not ok then
+        check r "i_ verdict" false
+        print "        FAIL "
+        print path
+        go = I32 (I64 got_off)
+        println "  -> kind ${got_kind}, offset ${go}"
+
+    Drop.drop (mut path)
+    Drop.drop (mut full)
+    Drop.drop (mut want_kind_name)
+    ok
+
+/// The kind *names*, not their numbers: the file has to be readable, because being reviewable is
+/// the entire point of checking it in. An unknown name is `ek_none`, which no REJECT row can match.
+kind_code (name: ref String): I32 =
+    if name == "ek_utf8" then ek_utf8 ()
+    else if name == "ek_bom" then ek_bom ()
+    else if name == "ek_unexpected_byte" then ek_unexpected_byte ()
+    else if name == "ek_unexpected_eof" then ek_unexpected_eof ()
+    else if name == "ek_bad_escape" then ek_bad_escape ()
+    else if name == "ek_lone_surrogate" then ek_lone_surrogate ()
+    else if name == "ek_control_char" then ek_control_char ()
+    else if name == "ek_bad_number" then ek_bad_number ()
+    else if name == "ek_number_range" then ek_number_range ()
+    else if name == "ek_depth" then ek_depth ()
+    else if name == "ek_trailing" then ek_trailing ()
+    else if name == "ek_dup_key" then ek_dup_key ()
+    else ek_none ()
+
+suite_path (base: ref String): String =
+    var v: Vec U8 = Vec.empty ()
+    push_string (mut v) (ref "tests/corpus/JSONTestSuite/test_parsing/")
+    push_string (mut v) base
+    bytes = byteslice v.data (v.len ())
+    s = line_string (ref bytes) 0usz (v.len ())
+    Drop.drop (mut v)
+    s
+
+/// The stack bombs, specifically. They must come back as `ek_depth` — not as a segfault, and not
+/// as some incidental syntax error that would pass the accept/reject test for the wrong reason.
+suite_depth_bombs (r: mut TestReport): Unit =
+    section "the depth bombs return ek_depth (and do not touch the C stack)"
+    check_depth_bomb r (ref "tests/corpus/JSONTestSuite/test_parsing/n_structure_100000_opening_arrays.json")
+    check_depth_bomb r (ref "tests/corpus/JSONTestSuite/test_parsing/n_structure_open_array_object.json")
+
+check_depth_bomb (r: mut TestReport) (path: ref String): Unit =
+    f = corpus_load path
+    if not (corpus_ok (ref f)) then
+        check r "depth bomb file loaded" false
+    else
+        e = parse_err (corpus_bytes (ref f)) (parse_opts_default ())
+        check_i32 r "-> ek_depth" (err_kind (ref e)) (ek_depth ())
+        corpus_free (ref f)
+
+// --- error-offset vectors ---------------------------------------------------------------------
+
+/// The offset is the *actionable* byte, and each of these pins one. A parser that rejects the right
+/// inputs at the wrong place is a parser whose errors are useless — and nothing in the corpus would
+/// catch it, because JSONTestSuite only records accept/reject.
+vec_check (r: mut TestReport) (name: String) (b: ByteSlice) (opts: ParseOpts) (want_kind: I32) (want_off: Usz): Unit =
+    e = parse_err b opts
+    got_kind = err_kind (ref e)
+    got_off = err_offset (ref e)
+    if got_kind == want_kind and got_off == want_off then check r name true
+    else
+        check r name false
+        gk = got_kind
+        wk = want_kind
+        go = I32 (I64 got_off)
+        wo = I32 (I64 want_off)
+        println "        got (kind ${gk}, offset ${go}), want (kind ${wk}, offset ${wo})"
+
+/// A vector whose bytes cannot be a string literal — a raw control byte, invalid UTF-8, a BOM.
+/// (Ante has no `\x` escapes: binary is decimal ints or a file, never a literal.)
+vec_bytes_check (r: mut TestReport) (name: String) (v: ref Vec U8) (want_kind: I32) (want_off: Usz): Unit =
+    vec_check r name (byteslice v.data v.len) (parse_opts_default ()) want_kind want_off
+
+parse_error_vectors (r: mut TestReport): Unit =
+    section "error-offset vectors — the kind AND the byte"
+    d = parse_opts_default ()
+
+    // Structure.
+    vec_check r "empty input -> eof at 0" (bs_from_string (ref "")) d (ek_unexpected_eof ()) 0usz
+    vec_check r "whitespace only -> eof at end" (bs_from_string (ref "   ")) d (ek_unexpected_eof ()) 3usz
+    vec_check r "`[` -> eof at 1" (bs_from_string (ref "[")) d (ek_unexpected_eof ()) 1usz
+    vec_check r "`tru` -> eof at 3" (bs_from_string (ref "tru")) d (ek_unexpected_eof ()) 3usz
+    vec_check r "`tru3` -> unexpected byte at 3" (bs_from_string (ref "tru3")) d (ek_unexpected_byte ()) 3usz
+    vec_check r "`[1,]` -> unexpected byte at 3" (bs_from_string (ref "[1,]")) d (ek_unexpected_byte ()) 3usz
+    vec_check r "`[,1]` -> unexpected byte at 1" (bs_from_string (ref "[,1]")) d (ek_unexpected_byte ()) 1usz
+    vec_check r "`[1 2]` -> unexpected byte at 3" (bs_from_string (ref "[1 2]")) d (ek_unexpected_byte ()) 3usz
+    vec_check r "`{\"a\" 1}` -> unexpected byte at 5" (bs_from_string (ref "{\"a\" 1}")) d (ek_unexpected_byte ()) 5usz
+    vec_check r "`{\"a\":}` -> unexpected byte at 5" (bs_from_string (ref "{\"a\":}")) d (ek_unexpected_byte ()) 5usz
+    vec_check r "`{1:2}` -> unexpected byte at 1" (bs_from_string (ref "{1:2}")) d (ek_unexpected_byte ()) 1usz
+    vec_check r "`1 x` -> trailing at 2" (bs_from_string (ref "1 x")) d (ek_trailing ()) 2usz
+
+    // Numbers: syntax only in J3, but the whole token grammar is here.
+    vec_check r "`01` -> bad number at 1" (bs_from_string (ref "01")) d (ek_bad_number ()) 1usz
+    vec_check r "`1.` -> bad number at 2" (bs_from_string (ref "1.")) d (ek_bad_number ()) 2usz
+    vec_check r "`1.e5` -> bad number at 2" (bs_from_string (ref "1.e5")) d (ek_bad_number ()) 2usz
+    vec_check r "`1e+` -> bad number at 3" (bs_from_string (ref "1e+")) d (ek_bad_number ()) 3usz
+    vec_check r "`-` -> bad number at 1" (bs_from_string (ref "-")) d (ek_bad_number ()) 1usz
+    vec_check r "`-.5` -> bad number at 1" (bs_from_string (ref "-.5")) d (ek_bad_number ()) 1usz
+
+    // Strings.
+    vec_check r "`\"\\q\"` -> bad escape at 2" (bs_from_string (ref "\"\\q\"")) d (ek_bad_escape ()) 2usz
+    vec_check r "`\"\\uD800\"` -> lone surrogate at 1" (bs_from_string (ref "\"\\uD800\"")) d (ek_lone_surrogate ()) 1usz
+    vec_check r "`\"\\uDC00\"` (low first) -> lone surrogate at 1" (bs_from_string (ref "\"\\uDC00\"")) d (ek_lone_surrogate ()) 1usz
+    vec_check r "`\"\\uD800\\uD800\"` -> lone surrogate at 1" (bs_from_string (ref "\"\\uD800\\uD800\"")) d (ek_lone_surrogate ()) 1usz
+    vec_check r "`\"\\u00ZZ\"` -> bad escape at 5 (the first non-hex digit)" (bs_from_string (ref "\"\\u00ZZ\"")) d (ek_bad_escape ()) 5usz
+    vec_check r "unterminated string -> eof" (bs_from_string (ref "\"abc")) d (ek_unexpected_eof ()) 4usz
+
+    // A raw control byte inside a string: `"a<0x1F>b"`. Not expressible as a literal.
+    var ctl: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut ctl) 34
+    push_ascii_byte (mut ctl) 97
+    push_ascii_byte (mut ctl) 31        // a raw control byte — ILLEGAL in a JSON string
+    push_ascii_byte (mut ctl) 98
+    push_ascii_byte (mut ctl) 34
+    vec_bytes_check r "raw control byte in a string -> control char at 2" (ref ctl) (ek_control_char ()) 2usz
+
+    // Raw 127 (DEL), by contrast, is perfectly LEGAL — the favourite trick question.
+    var del: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut del) 34
+    push_ascii_byte (mut del) 97
+    push_ascii_byte (mut del) 127
+    push_ascii_byte (mut del) 34
+    e_del = parse_err (byteslice del.data del.len) d
+    check_i32 r "raw 127 (DEL) in a string is accepted" (err_kind (ref e_del)) (ek_none ())
+
+    // Invalid UTF-8 inside a string: `"a<0xFF>"`.
+    var bad: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut bad) 34
+    push_ascii_byte (mut bad) 97
+    push_ascii_byte (mut bad) 255       // never a legal UTF-8 lead byte
+    push_ascii_byte (mut bad) 34
+    vec_bytes_check r "invalid UTF-8 in a string -> ek_utf8 at 2" (ref bad) (ek_utf8 ()) 2usz
+
+    // A BOM at offset 0 — well-formed UTF-8, and still not a legal JSON text (D9).
+    var bom: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut bom) 239
+    push_ascii_byte (mut bom) 187
+    push_ascii_byte (mut bom) 191
+    push_ascii_byte (mut bom) 49        // '1' — otherwise a perfectly good document
+    vec_bytes_check r "a BOM is ek_bom at 0 (even though it is valid UTF-8)" (ref bom) (ek_bom ()) 0usz
+
+    // Depth: 200 nested arrays against the default limit of 128. The error lands on the 129th '['.
+    var deep: Vec U8 = Vec.empty ()
+    var i = 0
+    while i < 200 do
+        push_ascii_byte (mut deep) 91   // '['
+        i += 1
+    vec_bytes_check r "129 levels deep -> ek_depth at byte 128" (ref deep) (ek_depth ()) 128usz
+
+    // ...and exactly 128 levels is fine (an off-by-one here would reject valid documents).
+    var ok128: Vec U8 = Vec.empty ()
+    i := 0
+    while i < 128 do
+        push_ascii_byte (mut ok128) 91
+        i += 1
+    i := 0
+    while i < 128 do
+        push_ascii_byte (mut ok128) 93  // ']'
+        i += 1
+    e128 = parse_err (byteslice ok128.data ok128.len) d
+    check_i32 r "exactly 128 levels deep is accepted" (err_kind (ref e128)) (ek_none ())
+
+    // Duplicate keys: kept by default (D7), an error only when asked for.
+    dup = "{\"a\":1,\"a\":2}"
+    e_dup_default = parse_err (bs_from_string (ref dup)) d
+    check_i32 r "duplicate keys are accepted by default (D7)" (err_kind (ref e_dup_default)) (ek_none ())
+    vec_check r "reject_dup_keys -> ek_dup_key at the second key's quote (7)"
+        (bs_from_string (ref dup)) (parse_opts 128 true) (ek_dup_key ()) 7usz
+
+// --- values that J3 can already assert ---------------------------------------------------------
+
+/// Numbers are stubbed, but strings and structure are real — and the string path is the part with
+/// the subtle failure modes, so it gets checked now rather than in J5.
+parse_values (r: mut TestReport): Unit =
+    section "parsed structure and string bodies"
+    d = parse_opts_default ()
+
+    match jd_parse (bs_from_string (ref "[1,2,3]")) d
+    | Error _ -> check r "`[1,2,3]` parses to a 3-element array" false
+    | Ok (doc, root) ->
+        check_i32 r "root is an array" (jd_tag (ref doc) root) (jt_arr ())
+        check_usz r "with 3 elements" (jd_arr_len (ref doc) root) 3usz
+        jd_free doc
+
+    match jd_parse (bs_from_string (ref "{}")) d
+    | Error _ -> check r "`{}` parses to an empty object" false
+    | Ok (doc, root) ->
+        check_i32 r "root is an object" (jd_tag (ref doc) root) (jt_obj ())
+        check_usz r "with 0 members" (jd_obj_len (ref doc) root) 0usz
+        jd_free doc
+
+    // Escapes: the body must come out UNESCAPED.
+    match jd_parse (bs_from_string (ref "\"a\\nb\\u0041\\\"\"")) d
+    | Error _ -> check r "escapes are decoded" false
+    | Ok (doc, root) ->
+        check_i32 r "a string node" (jd_tag (ref doc) root) (jt_str ())
+        check r "`a\\nb\\u0041\\\"` -> the 5 bytes a LF b A \"" (jd_str (ref doc) root == "a\nbA\"")
+        jd_free doc
+
+    // A surrogate pair must combine into one astral codepoint (U+1F600, 4 UTF-8 bytes).
+    match jd_parse (bs_from_string (ref "\"\\uD83D\\uDE00\"")) d
+    | Error _ -> check r "a surrogate pair decodes to one astral codepoint" false
+    | Ok (doc, root) ->
+        s = jd_str (ref doc) root
+        sb = bs_from_string s
+        check_usz r "`\\uD83D\\uDE00` -> 4 bytes of UTF-8" (bs_len (ref sb)) 4usz
+        jd_free doc
+
+// --- the differential lane (J4 Task 5) ----------------------------------------------------------
+
+/// Our parse verdict for every file in the corpus manifest, written to `out_path` — one line per
+/// file, `<path> OK` or `<path> ERR <kind> <offset>`.
+///
+/// run.sh diffs the first two fields of this against `json-oracle parse` over the same files. That
+/// is the whole differential: 318 JSONTestSuite cases plus the 148 UTF-8 corpus files, our verdict
+/// against serde_json's, no whitelist. The extra two fields are ours alone — the oracle has no
+/// opinion about *why* it rejected something, and the projection in run.sh drops them — but they
+/// are what makes `tests/expectations_i.txt` reviewable, and what turns a failing diff line into a
+/// diagnosis instead of a shrug.
+///
+/// Every file, not just the .json ones: a text file that is not JSON must be rejected by both, and
+/// the UTF-8 corpus is 148 more chances to disagree, for free.
+parse_corpus_verdicts (manifest_path: ref String) (out_path: ref String): Bool =
+    var lines = corpus_lines manifest_path
+    if lines.len () == 0usz then
+        println "parse-corpus: manifest is empty or missing"
+        Drop.drop (mut lines)
+        return false
+
+    var out: Vec U8 = Vec.empty ()
+    var i = 0usz
+    while i < lines.len () do
+        path = line_ref (ref lines) i
+        f = corpus_load path
+        if not (corpus_ok (ref f)) then
+            print "parse-corpus: cannot read "
+            println path
+            Drop.drop (mut out)
+            Drop.drop (mut lines)
+            return false
+        e = parse_err (corpus_bytes (ref f)) (parse_opts_default ())
+        push_string (mut out) path
+        push_verdict (mut out) (ref e)
+        corpus_free (ref f)
+        i += 1usz
+
+    ok = corpus_write out_path (ref out)
+    Drop.drop (mut out)
+    Drop.drop (mut lines)
+    ok
+
+/// ` OK\n`, or ` ERR <kind> <offset>\n`.
+push_verdict (out: mut Vec U8) (e: ref JsonErr): Unit =
+    push_ascii_byte out 32                      // ' '
+    if err_kind e == ek_none () then
+        push_string out (ref "OK")
+    else
+        push_string out (ref "ERR ")
+        push_decimal out (U64 (Usz (err_kind e)))
+        push_ascii_byte out 32
+        push_decimal out (U64 (err_offset e))
+    push_ascii_byte out 10                      // '\n'
+
+parse_suite (r: mut TestReport): Unit =
+    parse_error_vectors r
+    parse_values r
+    suite_depth_bombs r
+    suite_gate r
+    suite_expectations_i r

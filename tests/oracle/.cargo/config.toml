@@ -1,0 +1,7 @@
+# Committed alongside `vendor/` by the one-time `cargo vendor` run (JSON_PLAN §9.3): after that,
+# the oracle builds `--offline` like everything else in this repo, with no network and no crates.io.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

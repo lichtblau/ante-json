@@ -1,0 +1,78 @@
+# The i_ files — JSONTestSuite's implementation-defined cases (J4 Task 4).
+#
+# `y_` must parse and `n_` must not; the `i_` files are the ones RFC 8259 leaves to the
+# implementation, so the suite records no verdict for them and *someone has to decide*. This file
+# is that decision, one row per file, and it is a contract: a future behavior change has to show up
+# here as a reviewed diff, not as a silently different answer.
+#
+#   <file>TAB<ACCEPT|REJECT>TAB<kind>TAB<offset>       kind and offset are `-` on an ACCEPT
+#
+# The rows can be regenerated — `./run.sh && python3 scripts/gen-expectations-i.py` — but that
+# script only writes down what we currently do, so it can never disagree with us. It exists to
+# produce a *diff to read*, not a verdict to trust. The verdicts are trusted because run.sh checks
+# every one of them against serde_json on every run, and because of the rules below.
+#
+# None of these rows is a free choice — each falls out of a decision already made in JSON_PLAN, and
+# every one of them agrees with serde_json (run.sh's parse differential proves that over the whole
+# corpus, on every run):
+#
+#   numbers, huge magnitude (1.5e+9999)      REJECT ek_number_range — a finite lexeme whose value is
+#                                            not finite is an error, not an infinity (D4). The offset
+#                                            is the lexeme's first byte: 1, inside the wrapping array.
+#   numbers, huge precision / tiny magnitude ACCEPT — 123.456e-789 underflows to 0.0 and
+#                                            -1e-78966669688735689 to -0.0. Underflow is *correct
+#                                            rounding*, not overflow. A 100000000000000000000 is
+#                                            past u64, so it is simply an f64 (D2).
+#   lone or inverted surrogate escapes       REJECT ek_lone_surrogate — \uD800 with no low
+#                                            surrogate cannot encode a scalar value, and the DOM's
+#                                            invariant is that strings are valid UTF-8 (D6). The
+#                                            offset is the start of the *escape*, the byte to fix.
+#   invalid UTF-8 bytes in a string          REJECT ek_utf8 — the input is bytes, and JSON text is
+#                                            UTF-8 (D5). Overlong forms, lone continuations, CESU-8
+#                                            surrogates and > U+10FFFF are all rejected by the
+#                                            strict Table 3-7 validator (J1).
+#   UTF-16 / UTF-32 encoded documents        REJECT ek_unexpected_byte — we do not sniff encodings.
+#                                            A NUL or a 0xFF where a value should start is just a
+#                                            byte that cannot start a value. (0xFFFE is a UTF-16 BOM,
+#                                            not the UTF-8 one, so it is not ek_bom.)
+#   a UTF-8 BOM                              REJECT ek_bom at 0 — well-formed UTF-8, and still not a
+#                                            legal JSON text (D9). Its own kind, because "there is a
+#                                            BOM" is the single most useful thing to tell a caller.
+#   500 nested arrays                        REJECT ek_depth at 128 — max_depth defaults to 128,
+#                                            serde_json's default (§1). Not a stack overflow: the
+#                                            parser refuses before it recurses.
+i_number_double_huge_neg_exp.json	ACCEPT	-	-
+i_number_huge_exp.json	REJECT	ek_number_range	1
+i_number_neg_int_huge_exp.json	REJECT	ek_number_range	1
+i_number_pos_double_huge_exp.json	REJECT	ek_number_range	1
+i_number_real_neg_overflow.json	REJECT	ek_number_range	1
+i_number_real_pos_overflow.json	REJECT	ek_number_range	1
+i_number_real_underflow.json	ACCEPT	-	-
+i_number_too_big_neg_int.json	ACCEPT	-	-
+i_number_too_big_pos_int.json	ACCEPT	-	-
+i_number_very_big_negative_int.json	ACCEPT	-	-
+i_object_key_lone_2nd_surrogate.json	REJECT	ek_lone_surrogate	2
+i_string_1st_surrogate_but_2nd_missing.json	REJECT	ek_lone_surrogate	2
+i_string_1st_valid_surrogate_2nd_invalid.json	REJECT	ek_lone_surrogate	2
+i_string_UTF-16LE_with_BOM.json	REJECT	ek_unexpected_byte	0
+i_string_UTF-8_invalid_sequence.json	REJECT	ek_utf8	7
+i_string_UTF8_surrogate_U+D800.json	REJECT	ek_utf8	2
+i_string_incomplete_surrogate_and_escape_valid.json	REJECT	ek_lone_surrogate	2
+i_string_incomplete_surrogate_pair.json	REJECT	ek_lone_surrogate	2
+i_string_incomplete_surrogates_escape_valid.json	REJECT	ek_lone_surrogate	2
+i_string_invalid_lonely_surrogate.json	REJECT	ek_lone_surrogate	2
+i_string_invalid_surrogate.json	REJECT	ek_lone_surrogate	2
+i_string_invalid_utf-8.json	REJECT	ek_utf8	2
+i_string_inverted_surrogates_U+1D11E.json	REJECT	ek_lone_surrogate	2
+i_string_iso_latin_1.json	REJECT	ek_utf8	2
+i_string_lone_second_surrogate.json	REJECT	ek_lone_surrogate	2
+i_string_lone_utf8_continuation_byte.json	REJECT	ek_utf8	2
+i_string_not_in_unicode_range.json	REJECT	ek_utf8	2
+i_string_overlong_sequence_2_bytes.json	REJECT	ek_utf8	2
+i_string_overlong_sequence_6_bytes.json	REJECT	ek_utf8	2
+i_string_overlong_sequence_6_bytes_null.json	REJECT	ek_utf8	2
+i_string_truncated-utf-8.json	REJECT	ek_utf8	2
+i_string_utf16BE_no_BOM.json	REJECT	ek_unexpected_byte	0
+i_string_utf16LE_no_BOM.json	REJECT	ek_unexpected_byte	1
+i_structure_500_nested_arrays.json	REJECT	ek_depth	128
+i_structure_UTF-8_BOM_empty_object.json	REJECT	ek_bom	0

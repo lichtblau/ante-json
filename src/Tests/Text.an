@@ -1,0 +1,93 @@
+// Small text/byte helpers for the test lanes — TEST-ONLY (`Local.Tests.*`).
+//
+// Nothing here is clever; it exists because the lanes have to *emit* and *parse* plain text
+// (verdict files, expectation sidecars, `numbers.txt` in J4) and Ante's stdlib is deliberately
+// thin: there is no `Cast U64 String`, and only signed ints interpolate into "${...}"
+// (JSON_PLAN §10). So decimal formatting is a div/mod loop, written once, here.
+//
+// Kept out of `src/Json/` on purpose — the library formats its own numbers (J4/J5) and must not
+// grow a dependency on test code (the firewall).
+
+import Std.Vec.Vec, empty, push, len, drop_vec
+import Std.C.malloc, memcpy
+import Local.Util.Bytes.ByteSlice, bs_len, bs_get, bs_byte, bs_from_string
+
+export parse_u64_range, parse_u64, push_decimal, push_string, push_ascii_byte, push_u32_le,
+    field_end, u64_string
+
+/// Parse the decimal digits in `[start, end)` as a U64. Non-digits are skipped; there is no
+/// overflow check and no sign — every input here is a number this repo generated itself.
+parse_u64_range (b: ref ByteSlice) (start: Usz) (end: Usz): U64 =
+    var acc: U64 = 0
+    var i = start
+    while i < end do
+        c = bs_get b i
+        if c >= 48 and c <= 57 then
+            acc := acc * 10 + U64 (Usz (c - 48))
+        i += 1usz
+    acc
+
+parse_u64 (s: ref String): U64 =
+    b = bs_from_string s
+    parse_u64_range (ref b) 0usz (bs_len (ref b))
+
+/// Append `v` as decimal digits. No temporary buffer and no reversal: find the highest power of
+/// ten first, then walk down. `v = 0` correctly yields a single "0".
+push_decimal (out: mut Vec U8) (v: U64): Unit =
+    var scale: U64 = 1
+    var x = v
+    while x >= 10 do
+        scale := scale * 10
+        x := x / 10
+    var d = scale
+    while d > 0 do
+        digit = (v / d) % 10
+        out.push (U8 (48 + digit))
+        d := d / 10
+
+/// `v` as an owned String. There is no `Cast U64 String` and only I32 interpolates into "${...}"
+/// (JSON_PLAN §10), so a failing test that wants to *show* a 64-bit payload has to build the text
+/// itself. J4's number lane prints bit patterns; this is how.
+u64_string (v: U64): String =
+    var digits: Vec U8 = Vec.empty ()
+    push_decimal (mut digits) v
+    n = digits.len ()
+    buf: Ptr U8 = malloc n
+    memcpy (transmute buf) (transmute digits.data) n
+    Drop.drop (mut digits)
+    String.from_parts (transmute buf) (U32 n)
+
+/// Append a String's bytes verbatim (no NUL, no length prefix — these are byte buffers).
+push_string (out: mut Vec U8) (s: ref String): Unit =
+    b = bs_from_string s
+    n = bs_len (ref b)
+    var i = 0usz
+    while i < n do
+        out.push (bs_byte (ref b) i)
+        i += 1usz
+
+/// Append one byte given as an I32 in 0..255 (no `Cast I32 U8` — stage through Usz).
+push_ascii_byte (out: mut Vec U8) (c: I32): Unit =
+    out.push (U8 (Usz c))
+
+/// Append `v` as a 4-byte little-endian length prefix.
+///
+/// The batch-file format both random lanes hand to the oracle: for each case, a 4-byte length and
+/// then exactly that many bytes. It is the simplest thing that can carry arbitrary bytes — invalid
+/// UTF-8, NULs and all — and it is what keeps those lanes at one process spawn rather than N (J1's
+/// 10^6 random strings, J7's fuzz cases).
+push_u32_le (out: mut Vec U8) (v: U64): Unit =
+    out.push (U8 (v % 256))
+    out.push (U8 ((v / 256) % 256))
+    out.push (U8 ((v / 65536) % 256))
+    out.push (U8 ((v / 16777216) % 256))
+
+/// The offset of the next occurrence of byte `sep` at or after `start`, or `bs_len b` if there is
+/// none — i.e. the end of the current field.
+field_end (b: ref ByteSlice) (start: Usz) (sep: I32): Usz =
+    n = bs_len b
+    var i = start
+    while i < n do
+        if bs_get b i == sep then return i
+        i += 1usz
+    n

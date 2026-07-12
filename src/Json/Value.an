@@ -1,0 +1,483 @@
+// The DOM: one `JsonDoc` owning everything, values addressed by `U32` node id (JSON_PLAN §5, D1).
+//
+// Not a recursive sum type, and that is the whole design. Ante moves non-`Copy` values on `match`,
+// cannot match on a `ref` of a sum type, and recursive struct types are unproven in the C backend.
+// Ids are `U32` — trivially `Copy` — so none of that applies: an accessor hands back an id, never a
+// borrowed subtree, and nothing is ever moved by looking at it.
+//
+// The other win is freeing. The document's *structure* lives in ids, not in nesting, so the four
+// pools are flat: a tree nested a million deep is still four `Vec`s, and releasing it is four
+// drops in a row rather than a recursion that would smash the C stack. There is no depth limit on
+// `jd_free`, because there is no recursion in it.
+//
+// ## Memory: this compiler AUTO-DROPS (and the plan predates that)
+//
+// JSON_PLAN §10 says "no drop glue". That was true once; it is not true now — auto-drop is the
+// compiler's default, and it synthesizes `drop (mut local)` at scope exit for every local its
+// move-tracker still sees as owned. Two consequences shape this file:
+//
+//   * `impl drop_jsondoc` below is what auto-drop calls. A `JsonDoc` that goes out of scope frees
+//     itself, error paths included — J3's parser can bail out of a half-built document without a
+//     single cleanup line.
+//
+//   * **`jd_free` consumes the doc** (`var d: JsonDoc`) instead of borrowing it (`mut d`), which
+//     is a deliberate deviation from J2's work order. A borrowing free is a *double free* here:
+//     the callee releases the pools through a borrow, the caller's move-tracker never learns of
+//     it, and the caller's scope drops the same doc again. Measured, not guessed — see the spike
+//     verdict in docs/json/J2.md.
+
+import Std.Vec.Vec, empty, push, len, drop_vec
+import Std.C.malloc, memcpy
+import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_from_string
+import Local.Util.Unicode.Utf8Strict.utf8s_validate
+
+export
+    JsonDoc, JsonNode, JsonErr, copy_jsonnode, drop_jsonnode, copy_jsonerr, drop_jsondoc,
+    jt_null, jt_bool, jt_i64, jt_u64, jt_f64, jt_str, jt_arr, jt_obj,
+    ek_none, ek_utf8, ek_bom, ek_unexpected_byte, ek_unexpected_eof, ek_bad_escape,
+    ek_lone_surrogate, ek_control_char, ek_bad_number, ek_number_range, ek_depth,
+    ek_trailing, ek_dup_key, ek_not_serializable,
+    json_err, err_kind, err_offset,
+    jd_new, jd_free, jd_len,
+    jd_mk_null, jd_mk_bool, jd_mk_i64, jd_mk_u64, jd_mk_f64, jd_mk_str, jd_mk_arr, jd_mk_obj,
+    jd_arr_push, jd_obj_push, jd_intern_bytes, jd_mk_str_bytes, jd_obj_push_id, jd_obj_has_key,
+    jd_tag, jd_as_bool, jd_as_i64, jd_as_u64, jd_as_f64, jd_num_as_f64, jd_payload,
+    jd_str, jd_arr_len, jd_arr_get, jd_obj_len, jd_obj_key, jd_obj_val, jd_obj_get,
+    jd_eq, str_eq_bytes, jsonerr_line_col, f64_is_finite
+
+// --- tags and error kinds ---------------------------------------------------------------------
+//
+// I32 constants, not an enum: all-nullary enums as generic args ICE the C backend, and a top-level
+// binding must be literal-foldable — so each is a `()`-taking function (JSON_PLAN §10).
+
+jt_null (): I32 = 0
+jt_bool (): I32 = 1
+jt_i64  (): I32 = 2
+jt_u64  (): I32 = 3
+jt_f64  (): I32 = 4
+jt_str  (): I32 = 5
+jt_arr  (): I32 = 6
+jt_obj  (): I32 = 7
+
+ek_none            (): I32 = 0
+ek_utf8            (): I32 = 1
+ek_bom             (): I32 = 2
+ek_unexpected_byte (): I32 = 3
+ek_unexpected_eof  (): I32 = 4
+ek_bad_escape      (): I32 = 5
+ek_lone_surrogate  (): I32 = 6
+ek_control_char    (): I32 = 7
+ek_bad_number      (): I32 = 8
+ek_number_range    (): I32 = 9
+ek_depth           (): I32 = 10
+ek_trailing        (): I32 = 11
+ek_dup_key         (): I32 = 12
+ek_not_serializable(): I32 = 13
+
+// --- types ------------------------------------------------------------------------------------
+
+/// A node: a tag and 8 bytes of payload. Bool is 0/1; i64 arrives via `transmute` (same width);
+/// u64 sits there directly; f64 is its *bits* (`transmute F64 -> U64`); str/arr/obj hold an index
+/// into the matching pool.
+///
+/// Storing f64 as bits rather than a float is what makes `jd_eq` exact: -0.0 and 0.0 have
+/// different bits, so they compare unequal, which is what a round-trip test needs (IEEE `==` says
+/// they are the same, and would let a serializer lose the sign).
+type JsonNode =
+    tag: I32
+    payload: U64
+
+impl copy_jsonnode: Copy JsonNode with (.*) = deref
+
+// `Vec t` needs `Drop t` to drop, and the Prelude only provides Drop for primitives. A no-op is
+// right: both fields are Copy. Without this impl the compiler skips the Vec's drop entirely and
+// `nodes` leaks silently.
+impl drop_jsonnode: Drop JsonNode with drop _ = ()
+
+/// A parse/serialize error: a kind and the byte offset where it happened. A `Copy` struct of ints
+/// rather than a sum type — the move-on-match problem again (JSON_PLAN §10) — so it can be
+/// returned, stored and inspected without ceremony.
+type JsonErr =
+    kind: I32
+    offset: Usz
+
+impl copy_jsonerr: Copy JsonErr with (.*) = deref
+
+json_err (kind: I32) (offset: Usz): JsonErr = JsonErr kind offset
+err_kind (e: ref JsonErr): I32 = e.kind
+err_offset (e: ref JsonErr): Usz = e.offset
+
+/// The document. One parse produces one of these, and it owns every byte of the result.
+type JsonDoc =
+    nodes: Vec JsonNode           // every value, in creation order; ids index this
+    arrs: Vec (Vec U32)           // element-id lists;    an arr node's payload indexes this
+    objs: Vec (Vec (U32, U32))    // (key-string-id, value-id) pairs, in insertion order
+    strs: Vec String              // unescaped string bodies — both values and object keys
+
+/// What auto-drop calls when a `JsonDoc` goes out of scope, and what `jd_free` calls explicitly.
+///
+/// Four drops, no recursion over the document. `drop_vec` cascades one level on its own (it drops
+/// every element before freeing the buffer), which is exactly the one level there is: the inner
+/// `Vec`s of `arrs`/`objs` and the `String`s of `strs`. Do **not** also drop them by hand — that
+/// is a double free, and the spike found it the hard way.
+impl drop_jsondoc: Drop JsonDoc with
+    drop (d: mut JsonDoc) =
+        Drop.drop (mut d.nodes)
+        Drop.drop (mut d.arrs)
+        Drop.drop (mut d.objs)
+        Drop.drop (mut d.strs)
+
+jd_new (): JsonDoc = JsonDoc (Vec.empty ()) (Vec.empty ()) (Vec.empty ()) (Vec.empty ())
+
+/// Release a document explicitly.
+///
+/// **Consumes** it — that is not a stylistic choice. A borrowing `jd_free (d: mut JsonDoc)` would
+/// free the pools while the caller still believes it owns the doc, and the caller's scope would
+/// free them again (docs/json/J2.md records the ASan abort). Taking it by value moves it out of
+/// the caller, so this is the only drop that can happen.
+///
+/// Callers who do not want to say this may simply let the doc go out of scope: auto-drop calls the
+/// same impl — *provided* `drop_jsondoc` is imported at the use site, since an ability impl that is
+/// not imported is not visible, and a Drop impl that is not visible is silently skipped.
+jd_free (var d: JsonDoc): Unit = Drop.drop (mut d)
+
+/// How many nodes the document holds (ids are 0 .. jd_len - 1).
+jd_len (d: ref JsonDoc): Usz = d.nodes.len ()
+
+// --- borrow helpers ---------------------------------------------------------------------------
+//
+// `Vec.get_unchecked` wants an `imm Vec t` and will not take a `ref`, so element borrows go
+// through `transmute (offset v.data i)` — the idiom the stdlib itself uses (AGENTS.md).
+
+node_at (d: ref JsonDoc) (id: U32): ref JsonNode = transmute (offset d.nodes.data (Usz id))
+str_pool_at (d: ref JsonDoc) (i: U32): ref String = transmute (offset d.strs.data (Usz i))
+arr_pool_at (d: ref JsonDoc) (i: U32): ref Vec U32 = transmute (offset d.arrs.data (Usz i))
+obj_pool_at (d: ref JsonDoc) (i: U32): ref Vec (U32, U32) = transmute (offset d.objs.data (Usz i))
+u32_at (v: ref Vec U32) (i: Usz): U32 = deref (transmute (offset v.data i) : ref U32)
+pair_at (v: ref Vec (U32, U32)) (i: Usz): (U32, U32) =
+    deref (transmute (offset v.data i) : ref (U32, U32))
+
+/// Append a node and return its id.
+push_node (d: mut JsonDoc) (tag: I32) (payload: U64): U32 =
+    id = U32 (d.nodes.len ())
+    d.nodes.push (JsonNode tag payload)
+    id
+
+/// A node's payload while holding the doc mutably. `ref d` on a `mut JsonDoc` yields
+/// `ref (mut JsonDoc)`, which is not `ref JsonDoc`, so the builders cannot reach `jd_payload` —
+/// they read the pool slot through this instead.
+payload_m (d: mut JsonDoc) (id: U32): U64 =
+    n: ref JsonNode = transmute (offset d.nodes.data (Usz id))
+    n.payload
+
+// --- builders ---------------------------------------------------------------------------------
+//
+// Every entry point defends an invariant, because the DOM's invariants are what let the rest of
+// the library be simple: numbers are canonically tagged, f64 payloads are finite, and string
+// bodies are valid UTF-8. If a builder let one of those through, `jd_eq` would be wrong and the
+// serializer would emit invalid JSON.
+
+jd_mk_null (d: mut JsonDoc): U32 = push_node d (jt_null ()) 0
+jd_mk_bool (d: mut JsonDoc) (b: Bool): U32 = push_node d (jt_bool ()) (if b then 1 else 0)
+
+jd_mk_i64 (d: mut JsonDoc) (v: I64): U32 = push_node d (jt_i64 ()) (transmute v)
+
+/// u64 that fits in an i64 is stored **as i64** — the canonical-number-tag invariant (D2).
+///
+/// The parser only ever reaches for the u64 tag above i64::MAX, and builders must agree, or two
+/// documents holding "the same number" could carry different tags and `jd_eq` would call them
+/// unequal. The round-trip lane would then fail on a value that round-tripped perfectly.
+jd_mk_u64 (d: mut JsonDoc) (v: U64): U32 =
+    if v <= 9223372036854775807 then push_node d (jt_i64 ()) v
+    else push_node d (jt_u64 ()) v
+
+/// NaN and +-inf are not JSON and never enter the DOM (D11). Rejecting them here — at the only
+/// door — is what lets the serializer trust its input.
+jd_mk_f64 (d: mut JsonDoc) (v: F64): Result U32 JsonErr =
+    if not (f64_is_finite v) then Error (json_err (ek_not_serializable ()) 0usz)
+    else Ok (push_node d (jt_f64 ()) (transmute v))
+
+/// Finite? Checked on the *bits*, not by comparing against literals: an all-ones exponent is inf
+/// or NaN, anything else is finite. `band` exists for U64 (JSON_PLAN §10), and 9218868437227405312
+/// is 0x7FF0000000000000 — there are no hex literals, so the mask is spelled in decimal.
+f64_is_finite (v: F64): Bool =
+    bits: U64 = transmute v
+    band bits 9218868437227405312 != 9218868437227405312
+
+/// Intern a string body, validating it. Returns its index in `strs`.
+///
+/// **Validates UTF-8** (J1's strict validator), because "DOM strings are valid UTF-8" is an
+/// invariant the serializer relies on to copy bytes through untouched. The parser has already
+/// validated what it copies; this is the door for hand-built documents, and it is not optional.
+intern_str (d: mut JsonDoc) (s: ref String): Result U32 JsonErr =
+    b = bs_from_string s
+    bad = utf8s_validate b
+    if bad >= 0 then Error (json_err (ek_utf8 ()) (Usz bad))
+    else
+        idx = U32 (d.strs.len ())
+        d.strs.push (clone s)
+        Ok idx
+
+jd_mk_str (d: mut JsonDoc) (s: ref String): Result U32 JsonErr =
+    match intern_str d s
+    | Ok idx -> Ok (push_node d (jt_str ()) (U64 (Usz idx)))
+    | Error e -> Error e
+
+// --- the parser's string path -----------------------------------------------------------------
+//
+// The parser builds each unescaped string body in a scratch `Vec U8` and hands the raw bytes
+// straight over, rather than going through a `String` it would have to build only to have us copy
+// it again. Taking (ptr, len) rather than a `ByteSlice` keeps the call sites simple: a ByteSlice
+// is taken by value and so *moves*, Copy impl notwithstanding, and these get used twice.
+//
+// The UTF-8 check is *not* skipped here even though the parser has already validated every byte it
+// copied. It is one linear pass over data that is already hot, and it is the difference between
+// "the DOM's strings are valid UTF-8 because we checked" and "...because the parser is correct" —
+// which is precisely the assumption a serializer that copies bytes through untouched must not make
+// on faith. If it ever fires, that is a parser bug caught at the door instead of invalid JSON
+// emitted a phase later.
+
+/// Intern a string body from raw bytes, validating it. Returns its index in `strs`.
+jd_intern_bytes (d: mut JsonDoc) (data: Ptr U8) (len: Usz): Result U32 JsonErr =
+    bad = utf8s_validate (byteslice data len)
+    if bad >= 0 then Error (json_err (ek_utf8 ()) (Usz bad))
+    else
+        idx = U32 (d.strs.len ())
+        d.strs.push (string_of_bytes data len)
+        Ok idx
+
+/// A string node from raw bytes.
+jd_mk_str_bytes (d: mut JsonDoc) (data: Ptr U8) (len: Usz): Result U32 JsonErr =
+    match jd_intern_bytes d data len
+    | Ok idx -> Ok (push_node d (jt_str ()) (U64 (Usz idx)))
+    | Error e -> Error e
+
+/// Copy `len` bytes into a fresh owned String. Length-based, so an embedded NUL is just a byte —
+/// which it must be: `\u0000` is legal JSON.
+string_of_bytes (data: Ptr U8) (len: Usz): String =
+    buf: Ptr Char = malloc (len + 1usz)
+    if len > 0usz then
+        ignore (memcpy (transmute buf : Ptr U8) data len)
+    String.from_parts buf (U32 len)
+
+/// Append a (key, value) pair whose key is **already interned** — the parser's path, since it has
+/// just interned the key in order to compare it against the existing ones.
+jd_obj_push_id (d: mut JsonDoc) (obj: U32) (key_id: U32) (val: U32): Unit =
+    slot = payload_m d obj
+    pairs: mut Vec (U32, U32) = ptr_to_mut (offset d.objs.data (Usz slot))
+    pairs.push (key_id, val)
+
+/// Does `obj` already hold a key byte-equal to the string at `key_id`? Only asked when
+/// `reject_dup_keys` is on (D7 keeps duplicates by default).
+///
+/// Byte comparison, never `==`: a JSON key may contain an embedded NUL, so `"a\0b"` and `"a"` are
+/// different keys even though `strcmp` would call them the same.
+jd_obj_has_key (d: mut JsonDoc) (obj: U32) (key_id: U32): Bool =
+    slot = payload_m d obj
+    pairs: ref Vec (U32, U32) = transmute (offset d.objs.data (Usz slot))
+    n = pairs.len ()
+    var i = 0usz
+    var found = false
+    while i < n do
+        kid = first (pair_at pairs i)
+        if kid != key_id then
+            a: ref String = transmute (offset d.strs.data (Usz kid))
+            b: ref String = transmute (offset d.strs.data (Usz key_id))
+            if str_eq_bytes a b then found := true
+        i += 1usz
+    found
+
+jd_mk_arr (d: mut JsonDoc): U32 =
+    idx = d.arrs.len ()
+    inner: Vec U32 = Vec.empty ()
+    d.arrs.push inner
+    push_node d (jt_arr ()) (U64 idx)
+
+jd_mk_obj (d: mut JsonDoc): U32 =
+    idx = d.objs.len ()
+    inner: Vec (U32, U32) = Vec.empty ()
+    d.objs.push inner
+    push_node d (jt_obj ()) (U64 idx)
+
+/// Append an element to an array node. The inner `Vec` is grown **in place** through `ptr_to_mut`
+/// — pulling it out and putting it back would copy the buffer pointer around and is exactly the
+/// move-semantics fight the pool design exists to avoid.
+jd_arr_push (d: mut JsonDoc) (arr: U32) (elem: U32): Unit =
+    slot = payload_m d arr
+    inner: mut Vec U32 = ptr_to_mut (offset d.arrs.data (Usz slot))
+    inner.push elem
+
+/// Append a (key, value) pair to an object node, in insertion order. Duplicate keys are *kept*
+/// (D7): the DOM preserves what the input said, and `jd_obj_get` is the thing that resolves them
+/// (last wins). The key goes through the validating string path.
+jd_obj_push (d: mut JsonDoc) (obj: U32) (key: ref String) (val: U32): Result Unit JsonErr =
+    match intern_str d key
+    | Error e -> Error e
+    | Ok key_id ->
+        slot = payload_m d obj
+        pairs: mut Vec (U32, U32) = ptr_to_mut (offset d.objs.data (Usz slot))
+        pairs.push (key_id, val)
+        Ok ()
+
+// --- accessors --------------------------------------------------------------------------------
+
+jd_tag (d: ref JsonDoc) (id: U32): I32 = (node_at d id).tag
+jd_payload (d: ref JsonDoc) (id: U32): U64 = (node_at d id).payload
+
+/// The typed readers. Each assumes the caller has checked `jd_tag` — that is the contract, and it
+/// is what the serializer does (switch on the tag, then read). A mismatched read returns a zero
+/// value rather than corrupting anything, but it is a bug at the call site.
+jd_as_bool (d: ref JsonDoc) (id: U32): Bool = jd_payload d id != 0
+jd_as_i64 (d: ref JsonDoc) (id: U32): I64 = transmute (jd_payload d id)
+jd_as_u64 (d: ref JsonDoc) (id: U32): U64 = jd_payload d id
+jd_as_f64 (d: ref JsonDoc) (id: U32): F64 = transmute (jd_payload d id)
+
+/// Any number as an F64, coalescing the three number tags. Lossy for large integers by nature
+/// (2^53 and up), which is why the DOM keeps them apart in the first place — this is a
+/// convenience for callers who genuinely want a float, not the way numbers are compared.
+jd_num_as_f64 (d: ref JsonDoc) (id: U32): F64 =
+    t = jd_tag d id
+    if t == jt_i64 () then F64 (jd_as_i64 d id)
+    else if t == jt_u64 () then F64 (jd_as_u64 d id)
+    else if t == jt_f64 () then jd_as_f64 d id
+    else 0.0
+
+/// The body of a string node. Borrowed, never moved — a `String` is not `Copy`, and handing one
+/// back by value would move it out of the pool and free it twice.
+jd_str (d: ref JsonDoc) (id: U32): ref String = str_pool_at d (U32 (Usz (jd_payload d id)))
+
+jd_arr_len (d: ref JsonDoc) (id: U32): Usz =
+    (arr_pool_at d (U32 (Usz (jd_payload d id)))).len ()
+
+jd_arr_get (d: ref JsonDoc) (id: U32) (i: Usz): U32 =
+    u32_at (arr_pool_at d (U32 (Usz (jd_payload d id)))) i
+
+jd_obj_len (d: ref JsonDoc) (id: U32): Usz =
+    (obj_pool_at d (U32 (Usz (jd_payload d id)))).len ()
+
+/// The i-th key of an object, in insertion order (duplicates included).
+jd_obj_key (d: ref JsonDoc) (id: U32) (i: Usz): ref String =
+    pairs = obj_pool_at d (U32 (Usz (jd_payload d id)))
+    str_pool_at d (first (pair_at pairs i))
+
+jd_obj_val (d: ref JsonDoc) (id: U32) (i: Usz): U32 =
+    pairs = obj_pool_at d (U32 (Usz (jd_payload d id)))
+    second (pair_at pairs i)
+
+/// Look a key up — **last wins** over duplicates (D7), matching JS `JSON.parse` and serde_json.
+///
+/// The scan runs to the end rather than stopping at the first hit, precisely so the *last* match
+/// is the answer. Comparison is byte-equality on the unescaped key via `str_eq_bytes`, not `==`:
+/// a JSON key may contain an embedded NUL (`\u0000` is legal), and no C string function may ever
+/// see these bytes.
+jd_obj_get (d: ref JsonDoc) (id: U32) (key: ref String): Maybe U32 =
+    pairs = obj_pool_at d (U32 (Usz (jd_payload d id)))
+    n = pairs.len ()
+    var found: Maybe U32 = None
+    var i = 0usz
+    while i < n do
+        p = pair_at pairs i
+        if str_eq_bytes (str_pool_at d (first p)) key then found := Some (second p)
+        i += 1usz
+    found
+
+/// Byte-equality on two string bodies. Explicit, and not `eq_string`/`==`: embedded NULs are legal
+/// in JSON strings, so nothing here may go near a C string routine, and the ability-impl import
+/// gotcha (§10) makes `==` a trap in a module that forgot the import.
+str_eq_bytes (a: ref String) (b: ref String): Bool =
+    ba = bs_from_string a
+    bb = bs_from_string b
+    na = bs_len (ref ba)
+    if na != bs_len (ref bb) then return false
+    var i = 0usz
+    while i < na do
+        if bs_get (ref ba) i != bs_get (ref bb) i then return false
+        i += 1usz
+    true
+
+// --- structural equality ----------------------------------------------------------------------
+
+/// Deep equality across two (possibly different) documents.
+///
+/// Numbers are equal iff **same tag and same payload bits**. That is stricter than IEEE `==` on
+/// purpose: `i64 1` is not `f64 1.0` (a serializer that printed `1.0` as `1` would silently change
+/// the type, and this is the check that catches it), and `-0.0` is not `0.0` (the sign bit is real
+/// data that must survive a round trip). Objects compare **in order**, duplicates included — the
+/// DOM preserves what the input said, so equality does too.
+///
+/// An explicit worklist, never recursion: a document can be nested arbitrarily deep, and this must
+/// not be the thing that overflows the C stack when the parser deliberately did not.
+jd_eq (da: ref JsonDoc) (ida: U32) (db: ref JsonDoc) (idb: U32): Bool =
+    var work: Vec (U32, U32) = Vec.empty ()
+    work.push (ida, idb)
+
+    var eq = true
+    while work.len () > 0usz do
+        match work.pop ()
+        | None -> ()
+        | Some pair ->
+            a = first pair
+            b = second pair
+            ta = jd_tag da a
+            tb = jd_tag db b
+            if ta != tb then
+                eq := false
+                work.clear ()
+            else if ta == jt_arr () then
+                n = jd_arr_len da a
+                if n != jd_arr_len db b then
+                    eq := false
+                    work.clear ()
+                else
+                    var i = 0usz
+                    while i < n do
+                        work.push (jd_arr_get da a i, jd_arr_get db b i)
+                        i += 1usz
+            else if ta == jt_obj () then
+                n = jd_obj_len da a
+                if n != jd_obj_len db b then
+                    eq := false
+                    work.clear ()
+                else
+                    var i = 0usz
+                    while i < n do
+                        if not (str_eq_bytes (jd_obj_key da a i) (jd_obj_key db b i)) then
+                            eq := false
+                            i := n
+                        else
+                            work.push (jd_obj_val da a i, jd_obj_val db b i)
+                            i += 1usz
+                    if not eq then work.clear ()
+            else if ta == jt_str () then
+                if not (str_eq_bytes (jd_str da a) (jd_str db b)) then
+                    eq := false
+                    work.clear ()
+            else
+                // null, bool, i64, u64, f64: the payload IS the value (f64 as its bits).
+                if jd_payload da a != jd_payload db b then
+                    eq := false
+                    work.clear ()
+    eq
+
+// --- diagnostics ------------------------------------------------------------------------------
+
+/// 1-based (line, column) for a byte offset — computed on demand, by scanning.
+///
+/// The parser tracks only the byte offset, because that is all it needs and counting lines on
+/// every byte would cost something on every parse. Line/column is a *diagnostic*, so it is paid
+/// for only when a human is going to read it. Counts LF (10) only: a lone CR is not a line break
+/// in JSON, and CRLF is counted once, at the LF.
+jsonerr_line_col (b: ByteSlice) (offset: Usz): (I32, I32) =
+    n = bs_len (ref b)
+    stop = if offset > n then n else offset
+    var line = 1
+    var col = 1
+    var i = 0usz
+    while i < stop do
+        if bs_get (ref b) i == 10 then
+            line += 1
+            col := 1
+        else
+            col += 1
+        i += 1usz
+    (line, col)

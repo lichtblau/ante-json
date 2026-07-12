@@ -1,0 +1,506 @@
+// The J1 UTF-8 lanes — TEST-ONLY (`Local.Tests.*`). JSON_PLAN §9.2.
+//
+// `Utf8Strict.an` is 60 lines of integer comparisons, and every one of them is a place a library
+// goes quietly wrong. So it gets four independent attacks, none of which trusts the others:
+//
+//   1. the exhaustive boundary sweep — ~1800 cases built in-runner from decimal byte arrays,
+//      walking BOTH SIDES of every boundary in Table 3-7. This is the one that catches a `>=`
+//      where the table says `>`;
+//   2. the corpus sidecar — the 62 Table 3-7 boundary files and Kuhn's 79 numbered cases, whose
+//      expectations were machine-derived and checked against Rust std, verdict and offset;
+//   3. the encoder round trip — `utf8s_encode` -> `utf8s_validate` -> decode with the VENDORED
+//      replacing decoder, which was written independently of ours;
+//   4. the differential lane against `std::str::from_utf8` itself, over the whole corpus and 10^6
+//      seeded random strings (driven by run.sh; the generator lives at the bottom of this file).
+//
+// Binary test data is *always* either a checked-in file or an array of decimal ints — Ante has no
+// `\x` string escapes, so there is no third option (JSON_PLAN §10).
+
+import Std.Vec.Vec, empty, push, len, clear, drop_vec   // drop_vec: the impl behind `Drop.drop`
+import Std.String.eq_string
+import Local.Tests.Runner.TestReport, check, check_i32, check_cases, section
+import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
+    corpus_write, line_ref
+import Local.Tests.Rand.Rand, rand_new, rand_below
+import Local.Tests.Text.parse_u64_range, push_decimal, push_string, push_ascii_byte, push_u32_le,
+    field_end
+import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_from_string
+import Local.Util.Unicode.Utf8Strict.utf8s_validate, utf8s_encode, utf8s_scan_json_verbatim,
+    scan_reason, scan_offset, sr_end, sr_quote, sr_backslash, sr_control, sr_invalid
+import Local.Util.Unicode.Utf8.utf8_chars, utf8_next, utf8_has_next
+
+export utf8_suite, utf8_corpus_verdicts, utf8_random_sweep
+
+/// -1: the value `utf8s_validate` returns for well-formed input. Written as `0 - 1` because a
+/// top-level binding must be literal-foldable (JSON_PLAN §10), and as a function so it is one.
+valid (): I64 = 0 - 1
+
+// --- 1. the exhaustive boundary sweep ---------------------------------------------------------
+
+/// Probe bytes for the sweep: every boundary in Table 3-7 and one byte either side of it, plus a
+/// few ordinary values. 127/128 (ASCII|continuation), 143/144 (F0 and F4's cut), 159/160 (ED and
+/// E0's cut), 191/192 (continuation|lead) are the four crossings that matter; 193/194 is the C1/C2
+/// overlong cut, and 244/245 the last legal lead.
+sweep_probes: Array 21 I32 =
+    [0, 31, 32, 65, 126, 127, 128, 129, 142, 143, 144, 158, 159, 160, 170, 190, 191, 192, 193, 244, 255]
+
+probe_at (i: I32): I32 = deref (array_get (ref sweep_probes) (transmute (Isz i) : Usz))
+probe_count (): I32 = 21
+
+/// Running tally for the sweep — thousands of cases, so they report as one line, not thousands.
+type Sweep =
+    total: I32
+    failed: I32
+
+/// Validate `b` and compare against the expected answer (`valid ()` or the offset of the first
+/// ill-formed sequence). Prints the first few failures in full — with thousands of cases, "12
+/// failed" is useless unless it also says *which* bytes.
+///
+/// Takes a ByteSlice rather than the Vec so it can be called with a `var` local or a `mut` param
+/// without fighting the borrow forms. Note the `I32` casts on the way into "${...}": only I32 has
+/// a `Cast .. String` impl, so an I64 does not interpolate (JSON_PLAN §10).
+sweep_case (s: mut Sweep) (b: ByteSlice) (expect: I64): Unit =
+    got = utf8s_validate b
+    s.total += 1
+    if got != expect then
+        s.failed += 1
+        if s.failed <= 12 then
+            print "        FAIL [ "
+            var i = 0usz
+            while i < bs_len (ref b) do
+                v = bs_get (ref b) i
+                print "${v} "
+                i += 1usz
+            g = I32 got
+            e = I32 expect
+            println "] got ${g}, want ${e}"
+
+/// Sweep one lead byte: every probe at every trail position (all other positions held valid), plus
+/// every truncation of the valid sequence.
+///
+/// `lo2`/`hi2` are the lead's allowed range for the *second* byte — the four narrowed rows are the
+/// entire point of the exercise. Positions 3 and 4 are always the full 128..191.
+sweep_lead (s: mut Sweep) (buf: mut Vec U8) (lead: I32) (seq_len: I32) (lo2: I32) (hi2: I32): Unit =
+    // Mid-range valid bytes. The midpoint is used rather than a constant because a constant like
+    // 170 is *outside* ED's narrowed range (128..159) — exactly the trap being tested.
+    v2 = (lo2 + hi2) / 2
+    v3 = 159
+    v4 = 159
+
+    // (a) the second byte, over every probe.
+    var i = 0
+    while i < probe_count () do
+        c = probe_at i
+        buf.clear ()
+        push_ascii_byte buf lead
+        push_ascii_byte buf c
+        if seq_len >= 3 then push_ascii_byte buf v3
+        if seq_len >= 4 then push_ascii_byte buf v4
+        expect = if c >= lo2 and c <= hi2 then valid () else 0
+        sweep_case s (byteslice buf.data buf.len) expect
+        i += 1
+
+    // (b) the third byte (3- and 4-byte rows), second byte held valid.
+    if seq_len >= 3 then
+        i := 0
+        while i < probe_count () do
+            c = probe_at i
+            buf.clear ()
+            push_ascii_byte buf lead
+            push_ascii_byte buf v2
+            push_ascii_byte buf c
+            if seq_len >= 4 then push_ascii_byte buf v4
+            expect = if c >= 128 and c <= 191 then valid () else 0
+            sweep_case s (byteslice buf.data buf.len) expect
+            i += 1
+
+    // (c) the fourth byte (4-byte rows only).
+    if seq_len >= 4 then
+        i := 0
+        while i < probe_count () do
+            c = probe_at i
+            buf.clear ()
+            push_ascii_byte buf lead
+            push_ascii_byte buf v2
+            push_ascii_byte buf v3
+            push_ascii_byte buf c
+            expect = if c >= 128 and c <= 191 then valid () else 0
+            sweep_case s (byteslice buf.data buf.len) expect
+            i += 1
+
+    // (d) every truncation of the valid sequence. A lead whose continuations run past the end of
+    // input is an error AT THE LEAD — not at the end, and not silently accepted.
+    var t = 1
+    while t < seq_len do
+        buf.clear ()
+        push_ascii_byte buf lead
+        if t >= 2 then push_ascii_byte buf v2
+        if t >= 3 then push_ascii_byte buf v3
+        sweep_case s (byteslice buf.data buf.len) 0
+        t += 1
+
+utf8_sweep (r: mut TestReport): Unit =
+    section "exhaustive boundary sweep (Unicode Table 3-7)"
+    var s = Sweep 0 0
+    var buf: Vec U8 = Vec.empty ()
+
+    // All 256 single bytes. Valid iff ASCII: a bare continuation byte (128..191) is not a
+    // character, and neither is a lone lead.
+    var b = 0
+    while b < 256 do
+        buf.clear ()
+        push_ascii_byte (mut buf) b
+        sweep_case (mut s) (byteslice buf.data buf.len) (if b < 128 then valid () else 0)
+        b += 1
+
+    // Bytes that are NEVER a legal lead, each followed by perfectly plausible continuation bytes:
+    // 128..193 (bare continuations, plus C0/C1, which could only ever begin an overlong encoding of
+    // an ASCII character) and 245..255 (past U+10FFFF; FE/FF never occur in UTF-8 at all).
+    //
+    // The continuations matter. Testing these bytes *alone* proves nothing: a lone C0 is already
+    // rejected as a truncated 2-byte sequence, for the wrong reason entirely. It takes a complete,
+    // well-formed-looking `C0 AF` — the overlong '/' that is the classic security hole — to show
+    // the lead itself is refused. (A mutation test found this gap: a validator that accepted C0/C1
+    // passed the sweep until these cases existed.)
+    var bad_lead = 128
+    while bad_lead < 256 do
+        if bad_lead < 194 or bad_lead > 244 then
+            buf.clear ()
+            push_ascii_byte (mut buf) bad_lead
+            push_ascii_byte (mut buf) 175
+            push_ascii_byte (mut buf) 128
+            push_ascii_byte (mut buf) 128
+            sweep_case (mut s) (byteslice buf.data buf.len) 0
+        bad_lead += 1
+
+    // 2-byte rows: 194..223 (C0/C1 handled above).
+    var lead = 194
+    while lead <= 223 do
+        sweep_lead (mut s) (mut buf) lead 2 128 191
+        lead += 1
+
+    // 3-byte rows, including the two narrowed ones.
+    sweep_lead (mut s) (mut buf) 224 3 160 191   // < 160: overlong
+    lead := 225
+    while lead <= 236 do
+        sweep_lead (mut s) (mut buf) lead 3 128 191
+        lead += 1
+    sweep_lead (mut s) (mut buf) 237 3 128 159   // > 159: UTF-16 surrogate
+    lead := 238
+    while lead <= 239 do
+        sweep_lead (mut s) (mut buf) lead 3 128 191
+        lead += 1
+
+    // 4-byte rows, including the two narrowed ones.
+    sweep_lead (mut s) (mut buf) 240 4 144 191   // < 144: overlong
+    lead := 241
+    while lead <= 243 do
+        sweep_lead (mut s) (mut buf) lead 4 128 191
+        lead += 1
+    sweep_lead (mut s) (mut buf) 244 4 128 143   // > 143: beyond U+10FFFF
+
+    check_cases r "every case matches Table 3-7" s.failed s.total
+    Drop.drop (mut buf)
+
+// --- 2. the corpus sidecar --------------------------------------------------------------------
+
+/// Validate every file in `tests/corpus/utf8/gen/` and compare against `expectations.txt` —
+/// verdict *and* offset.
+///
+/// The sidecar covers the 62 Table 3-7 boundary files and all 79 of Kuhn's numbered cases, and
+/// every one of its expectations was machine-derived and then checked against `std::str::from_utf8`
+/// (see gen_utf8_corpus.py). So this lane pins our validator to Rust's, case by named case: a
+/// failure says `kuhn_4_1_1` (overlong '/'), not "something in the corpus".
+utf8_sidecar (r: mut TestReport): Unit =
+    section "corpus sidecar (Table 3-7 boundaries + Kuhn's stress test)"
+    var lines = corpus_lines (ref "tests/corpus/utf8/expectations.txt")
+    check r "expectations.txt loaded" (lines.len () > 0usz)
+
+    var s = Sweep 0 0
+    var i = 0usz
+    while i < lines.len () do
+        line = line_ref (ref lines) i
+        if not (is_blank_or_comment line) then
+            sidecar_case (mut s) line
+        i += 1usz
+
+    check_cases r "every corpus case matches the sidecar (verdict and offset)" s.failed s.total
+    Drop.drop (mut lines)
+
+/// Empty, or a `#` comment (35).
+is_blank_or_comment (line: ref String): Bool =
+    b = bs_from_string line
+    bs_len (ref b) == 0usz or bs_get (ref b) 0usz == 35
+
+/// One sidecar line: `<name><TAB>OK` or `<name><TAB>ERR<TAB><offset>` (9 = TAB).
+sidecar_case (s: mut Sweep) (line: ref String): Unit =
+    b = bs_from_string line
+    n = bs_len (ref b)
+    name_end = field_end (ref b) 0usz 9
+    verdict_start = name_end + 1usz
+    verdict_end = field_end (ref b) verdict_start 9
+
+    // 'O' (79) is OK; anything else is ERR, whose offset is the field after it.
+    expect =
+        if bs_get (ref b) verdict_start == 79 then valid ()
+        else I64 (Usz (parse_u64_range (ref b) (verdict_end + 1usz) n))
+
+    var path = clone (ref "tests/corpus/utf8/gen/")
+    path := path ++ substring line 0usz name_end
+
+    f = corpus_load (ref path)
+    s.total += 1
+    if not (corpus_ok (ref f)) then
+        s.failed += 1
+        print "        FAIL cannot read "
+        println path
+    else
+        got = utf8s_validate (corpus_bytes (ref f))
+        if got != expect then
+            s.failed += 1
+            g = I32 got
+            e = I32 expect
+            print "        FAIL "
+            print path
+            println ": got ${g}, want ${e}"
+        corpus_free (ref f)
+    Drop.drop (mut path)
+
+/// The bytes of `s` in `[start, end)` as an owned String.
+substring (s: ref String) (start: Usz) (end: Usz): String =
+    b = bs_from_string s
+    var out: Vec U8 = Vec.empty ()
+    var i = start
+    while i < end do
+        push_ascii_byte (mut out) (bs_get (ref b) i)
+        i += 1usz
+    string_of_bytes (mut out)
+
+/// Move a byte buffer into a String (transferring the buffer, as Std.String's own `of` does).
+string_of_bytes (v: mut Vec U8): String =
+    result = String.from_parts (transmute v.data) (U32 v.len)
+    v.data := null ()
+    v.len := 0usz
+    v.cap := 0usz
+    result
+
+// --- 3. the encoder round trip ----------------------------------------------------------------
+
+/// `utf8s_encode` -> `utf8s_validate` -> decode with the **vendored** replacing decoder -> the same
+/// codepoint back.
+///
+/// This is the one place the two decoders meet, and it is a genuine cross-check precisely because
+/// they were written independently and for opposite purposes: ours rejects, theirs replaces. On
+/// *well-formed* input they must agree — and if our encoder emitted an overlong or a bad
+/// continuation, our validator would reject it (catching us) or the vendored decoder would hand
+/// back U+FFFD instead of the codepoint (also catching us).
+utf8_encoder_roundtrip (r: mut TestReport): Unit =
+    section "encoder round trip (ours -> validator -> vendored decoder)"
+
+    // Every length boundary, and both edges of the surrogate hole.
+    cps: Array 10 I32 = [0, 127, 128, 2047, 2048, 55295, 57344, 65535, 65536, 1114111]
+
+    var failed = 0
+    var total = 0
+    var k = 0
+    while k < 10 do
+        cp = deref (array_get (ref cps) (transmute (Isz k) : Usz))
+        var buf: Vec U8 = Vec.empty ()
+        utf8s_encode cp (mut buf)
+
+        total += 1
+
+        // The encoding must be well-formed by our own strict rules...
+        v = utf8s_validate (byteslice buf.data buf.len)
+        if v != valid () then
+            failed += 1
+            off = I32 v
+            println "        FAIL cp ${cp}: our encoder produced bytes our validator rejects at ${off}"
+        else
+            // ...and the vendored decoder, which knows nothing about us, must read it back.
+            var it = utf8_chars (byteslice buf.data buf.len) 0usz
+            match utf8_next (mut it)
+            | Some got ->
+                if got != cp then
+                    failed += 1
+                    println "        FAIL cp ${cp}: vendored decoder read it back as ${got}"
+                else if utf8_has_next (ref it) then
+                    failed += 1
+                    println "        FAIL cp ${cp}: encoded to more bytes than one codepoint"
+            | None ->
+                failed += 1
+                println "        FAIL cp ${cp}: vendored decoder found no codepoint at all"
+
+        Drop.drop (mut buf)
+        k += 1
+
+    check_cases r "every boundary codepoint survives encode -> validate -> decode" failed total
+
+// --- the JSON fast path (used by J3, so it is pinned here) ------------------------------------
+
+/// `utf8s_scan_json_verbatim` stops at the right byte, for the right reason.
+///
+/// The subtle one is raw 127 (DEL): it is *legal* in a JSON string and must be scanned straight
+/// through. RFC 8259 excludes only 0..31. Libraries that reject it are wrong, and the n_ corpus
+/// checks it, so it is pinned here where the answer is cheap to see.
+utf8_scan (r: mut TestReport): Unit =
+    section "utf8s_scan_json_verbatim (J3's bulk-copy fast path)"
+
+    // [ 'a', 'b', '"', ... ] — stops at the quote.
+    var b1: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut b1) 97
+    push_ascii_byte (mut b1) 98
+    push_ascii_byte (mut b1) 34
+    s1 = utf8s_scan_json_verbatim (byteslice b1.data b1.len) 0usz
+    check_i32 r "stops at a quote" (scan_reason (ref s1)) (sr_quote ())
+    check_i32 r "  ...at the right offset" (I32 (I64 (scan_offset (ref s1)))) 2
+
+    // [ 'a', '\', 'n' ] — stops at the backslash.
+    var b2: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut b2) 97
+    push_ascii_byte (mut b2) 92
+    push_ascii_byte (mut b2) 110
+    s2 = utf8s_scan_json_verbatim (byteslice b2.data b2.len) 0usz
+    check_i32 r "stops at a backslash" (scan_reason (ref s2)) (sr_backslash ())
+
+    // [ 'a', 0x1F, 'b' ] — a raw control byte is ErrControlChar.
+    var b3: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut b3) 97
+    push_ascii_byte (mut b3) 31
+    s3 = utf8s_scan_json_verbatim (byteslice b3.data b3.len) 0usz
+    check_i32 r "stops at a raw control byte" (scan_reason (ref s3)) (sr_control ())
+
+    // [ 'a', 127, 0xC3, 0xA9 ] — DEL is LEGAL, and so is a 2-byte sequence: scan to the end.
+    var b4: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut b4) 97
+    push_ascii_byte (mut b4) 127
+    push_ascii_byte (mut b4) 195
+    push_ascii_byte (mut b4) 169
+    s4 = utf8s_scan_json_verbatim (byteslice b4.data b4.len) 0usz
+    check_i32 r "raw 127 (DEL) is legal and scans through" (scan_reason (ref s4)) (sr_end ())
+    check_i32 r "  ...to the end of the slice" (I32 (I64 (scan_offset (ref s4)))) 4
+
+    // [ 'a', 0xC3, 'b' ] — ill-formed UTF-8, reported at the lead.
+    var b5: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut b5) 97
+    push_ascii_byte (mut b5) 195
+    push_ascii_byte (mut b5) 98
+    s5 = utf8s_scan_json_verbatim (byteslice b5.data b5.len) 0usz
+    check_i32 r "stops at ill-formed UTF-8" (scan_reason (ref s5)) (sr_invalid ())
+    check_i32 r "  ...at the lead byte, not the bad trail" (I32 (I64 (scan_offset (ref s5)))) 1
+
+    Drop.drop (mut b1)
+    Drop.drop (mut b2)
+    Drop.drop (mut b3)
+    Drop.drop (mut b4)
+    Drop.drop (mut b5)
+
+utf8_suite (r: mut TestReport): Unit =
+    utf8_sweep r
+    utf8_sidecar r
+    utf8_encoder_roundtrip r
+    utf8_scan r
+
+// --- 4. the differential lane (driven by run.sh) ----------------------------------------------
+
+/// Append one verdict line: `<label> OK` or `<label> ERR <offset>` — the exact format the oracle
+/// prints, so run.sh can `diff` the two files and let a disagreement name itself.
+push_verdict (out: mut Vec U8) (v: I64): Unit =
+    if v == valid () then
+        push_string out (ref " OK")
+    else
+        push_string out (ref " ERR ")
+        push_decimal out (U64 (Usz v))
+    push_ascii_byte out 10
+
+/// Our verdict for every file in the corpus manifest, written to `out_path`.
+///
+/// The whole corpus, not just the UTF-8 one: JSONTestSuite is full of files that are invalid UTF-8
+/// on purpose (that is what several of the n_ and i_ cases *are*), so it doubles the size of this
+/// sweep for free.
+utf8_corpus_verdicts (manifest_path: ref String) (out_path: ref String): Bool =
+    var lines = corpus_lines manifest_path
+    if lines.len () == 0usz then
+        println "utf8-corpus: manifest is empty or missing"
+        Drop.drop (mut lines)
+        return false
+
+    var out: Vec U8 = Vec.empty ()
+    var i = 0usz
+    while i < lines.len () do
+        path = line_ref (ref lines) i
+        f = corpus_load path
+        if not (corpus_ok (ref f)) then
+            print "utf8-corpus: cannot read "
+            println path
+            Drop.drop (mut out)
+            Drop.drop (mut lines)
+            return false
+        push_string (mut out) path
+        push_verdict (mut out) (utf8s_validate (corpus_bytes (ref f)))
+        corpus_free (ref f)
+        i += 1usz
+
+    ok = corpus_write out_path (ref out)
+    Drop.drop (mut out)
+    Drop.drop (mut lines)
+    ok
+
+/// Generate `count` random byte strings from `seed`, validate each, and write two files: the cases
+/// themselves (length-prefixed, for `json-oracle utf8batch`) and our verdicts. run.sh diffs our
+/// verdicts against Rust's.
+///
+/// The byte distribution is deliberately *not* uniform. Uniform random bytes are almost all
+/// invalid almost immediately — the interesting region is where a sequence nearly works: lead
+/// bytes, continuation bytes, and the exact boundary values (143/144, 159/160, 191/192). So most
+/// bytes are drawn from a small pool of those, which is what makes short strings land on genuine
+/// near-misses (an E0 followed by 0x9F, an F4 followed by 0x90) rather than obvious garbage.
+///
+/// Seeded, and the seed is printed by run.sh: every failure replays exactly.
+utf8_random_sweep (seed: U64) (count: U64) (batch_path: ref String) (verdict_path: ref String): Bool =
+    var rng = rand_new seed
+    var batch: Vec U8 = Vec.empty ()
+    var verdicts: Vec U8 = Vec.empty ()
+
+    var n: U64 = 0
+    while n < count do
+        // Lengths 0..64: short strings are where truncation and boundary bugs live.
+        len = rand_below (mut rng) 65
+
+        // Build the case straight into the batch buffer, after its 4-byte little-endian length
+        // prefix — no second Vec, no copy. The slice below borrows that region, which is safe
+        // because nothing else pushes to `batch` until the next iteration.
+        push_u32_le (mut batch) len
+        start = batch.len ()
+        var k: U64 = 0
+        while k < len do
+            push_ascii_byte (mut batch) (random_interesting_byte (mut rng))
+            k += 1
+
+        b = byteslice (offset batch.data start) (Usz len)
+        push_decimal (mut verdicts) n
+        push_verdict (mut verdicts) (utf8s_validate b)
+        n += 1
+
+    ok_batch = corpus_write batch_path (ref batch)
+    ok_verdicts = corpus_write verdict_path (ref verdicts)
+
+    Drop.drop (mut batch)
+    Drop.drop (mut verdicts)
+    ok_batch and ok_verdicts
+
+/// U64 -> I32. There is no `Cast Usz I32`, so it goes the long way round (JSON_PLAN §10).
+u64_to_i32 (v: U64): I32 = I32 (I64 (Usz v))
+
+/// A byte biased toward the region where UTF-8 decisions are actually made.
+random_interesting_byte (rng: mut Rand): I32 =
+    roll = rand_below rng 100
+    if roll < 55 then
+        // The boundary values themselves and their neighbours — the near-miss generator.
+        probe_at (u64_to_i32 (rand_below rng 21))
+    else if roll < 80 then
+        // Anywhere in the non-ASCII half: leads and continuations in bulk.
+        u64_to_i32 (128 + rand_below rng 128)
+    else
+        // ...and plain uniform bytes, so ASCII and structure still appear.
+        u64_to_i32 (rand_below rng 256)

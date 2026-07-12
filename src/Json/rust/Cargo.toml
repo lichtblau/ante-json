@@ -1,0 +1,16 @@
+[package]
+name = "ante_json"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+# `staticlib` so the Ante `cc` link step can pull the shim symbols straight in (run.sh puts
+# libante_json.a on ANTE_LINK_ARGS). `rlib` so `cargo test` can build the crate's own tests.
+crate-type = ["staticlib", "rlib"]
+
+# No dependencies, ever: pure std, so this builds `--offline` from the first minute.
+[dependencies]
+
+# Standalone: not part of any cargo workspace above this directory.
+[workspace]

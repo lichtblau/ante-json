@@ -1,0 +1,54 @@
+// A borrowed byte view — the Ante analogue of Rust's `&[u8]`.
+//
+// The unicode/document layer passes around transient, zero-copy windows into
+// text storage (rope chunks, string bodies). Rust models these as `&[u8]`;
+// here they are a fat pointer `(data, len)`. This is NOT owned — never freed,
+// never grown — so it carries no refcount (unlike Ante's `String`). Byte reads
+// go through raw `Ptr U8` arithmetic, matching imm-ante's `byte_at` pattern.
+
+export
+    ByteSlice, byteslice, bs_empty, bs_from_string, copy_byteslice,
+    bs_len, bs_is_empty, bs_get, bs_byte, bs_sub, bs_prefix, bs_last
+
+type ByteSlice =
+    data: Ptr U8
+    len: Usz
+
+impl copy_byteslice: Copy ByteSlice with (.*) = deref
+
+byteslice (data: Ptr U8) (len: Usz): ByteSlice = ByteSlice data len
+
+bs_empty (): ByteSlice = ByteSlice (transmute 0usz) 0usz
+
+// A String's `data` is a `Ptr Char` (Char = 1 byte), i.e. a byte pointer, and
+// `length` is a byte count — so a String reinterprets directly as a ByteSlice.
+bs_from_string (s: ref String): ByteSlice =
+    ByteSlice (transmute s.data) (Usz s.length)
+
+bs_len (b: ref ByteSlice): Usz = b.len
+
+bs_is_empty (b: ref ByteSlice): Bool = b.len == 0usz
+
+// Byte at index as an I32 in 0..255. Caller guarantees i < len.
+bs_get (b: ref ByteSlice) (i: Usz): I32 =
+    v: U8 = deref_ptr (offset b.data i)
+    I32 v
+
+// Byte at index, unwidened. Same contract as `bs_get`; for callers that need the raw `U8`
+// (there is no `Cast I32 U8`), e.g. feeding bytes to the regex DFA.
+bs_byte (b: ref ByteSlice) (i: Usz): U8 = deref_ptr (offset b.data i)
+
+// Sub-slice starting at `start` (clamped), to the end.
+bs_sub (b: ref ByteSlice) (start: Usz): ByteSlice =
+    s = if start > b.len then b.len else start
+    ByteSlice (offset b.data s) (b.len - s)
+
+// Prefix of length `end` (clamped).
+bs_prefix (b: ref ByteSlice) (end: Usz): ByteSlice =
+    e = if end > b.len then b.len else end
+    ByteSlice b.data e
+
+// Last byte as I32 (0..255), or -1 if empty.
+bs_last (b: ref ByteSlice): I32 =
+    if b.len == 0usz then 0 - 1
+    else bs_get b (b.len - 1usz)

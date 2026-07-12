@@ -1,0 +1,224 @@
+// Numbers (JSON_PLAN §6) — the i64/u64/f64 conversion tower (decisions D2, D4).
+//
+// The grammar lives in the parser (`lex_number`); by the time a `NumTok` reaches this file the
+// lexeme is already known to be a well-formed JSON number. All that is left is deciding *which*
+// of the three number tags it becomes, and computing the value exactly:
+//
+//   integer, fits I64                                  -> jt_i64
+//   integer, positive, 2^63 ..= 2^64-1                 -> jt_u64
+//   `-0` (integer-shaped, zero, leading minus)         -> jt_f64, -0.0
+//   has `.` / `e` / `E`, or an integer past u64 max    -> jt_f64, via the shim
+//   finite lexeme that parses to +-inf (`1e309`)       -> ek_number_range
+//   underflow to +-0.0 (`1e-10000`)                    -> fine, that is correct rounding
+//
+// The table is serde_json's, deliberately (§1): the differential lane is only cheap if the two
+// agree on the debatable calls too, and "when is a number an integer" is the most debatable one
+// in JSON.
+//
+// What is *not* here is the two hard bits of numeric conversion — correctly-rounded decimal ->
+// binary and shortest-round-trip binary -> decimal. Those go through a Rust shim (D3): each is a
+// multi-week project to get right, and they are the two places JSON libraries are most often
+// quietly wrong. Rust's std has industry-grade implementations of both. Everything else — the
+// integer tower, the bound checks, the range policy — is pure Ante, below.
+//
+// Symbol naming is a hard rule (JSON_PLAN §10): `jsn_`-prefixed, appearing in no system header.
+// `ante build` exits 0 even when its cc step fails, so a collision with a libc/libm builtin would
+// not fail the build — it would silently produce no binary.
+
+import Std.C.malloc, free
+import Local.Util.Bytes.ByteSlice, byteslice, bs_get
+import Local.Json.Value.JsonDoc, JsonErr, json_err, ek_number_range,
+    jd_mk_i64, jd_mk_u64, jd_mk_f64, f64_is_finite
+
+export
+    F64Parse, copy_f64parse, num_f64_from_bytes, num_f64_to_string,
+    NumTok, copy_numtok, num_start, num_end, num_saw_minus, num_saw_frac_or_exp,
+    num_value
+
+// --- the shim's C API (src/Json/rust) --------------------------------------------------------
+// `ok` crosses as a C int (I32), never an Ante Bool.
+jsn_f64_from_str = extern "jsn_f64_from_str": fn (Ptr U8) Usz (Ptr I32) -> F64
+jsn_f64_to_str   = extern "jsn_f64_to_str":   fn F64 (Ptr U8) Usz -> Usz
+
+// A Copy struct of plain fields, not a sum type: non-Copy sum types cannot be matched through a
+// `ref` and MOVE on a by-value match (JSON_PLAN §10). This is the shape every small result in
+// this library takes.
+type F64Parse =
+    ok: Bool
+    value: F64
+
+impl copy_f64parse: Copy F64Parse with (.*) = deref
+
+/// A lexed number token: the exact bytes, plus the two facts that decide its tag (D2).
+///
+/// It lives here, not in the parser, because it is the parser's *handoff* to this file and
+/// nothing else consumes it. `[start, end)` indexes the original input — the lexeme is never
+/// copied, not even to talk to the shim.
+type NumTok =
+    start: Usz
+    end: Usz
+    saw_minus: Bool
+    saw_frac_or_exp: Bool
+
+impl copy_numtok: Copy NumTok with (.*) = deref
+
+num_start (t: ref NumTok): Usz = t.start
+num_end (t: ref NumTok): Usz = t.end
+num_saw_minus (t: ref NumTok): Bool = t.saw_minus
+num_saw_frac_or_exp (t: ref NumTok): Bool = t.saw_frac_or_exp
+
+// --- the integer tower ------------------------------------------------------------------------
+//
+// Both accumulators are guarded *before* the operation that would overflow, never after: signed
+// overflow is undefined in the C the backend emits, so "add, then notice it wrapped" is not a
+// check we are allowed to write. Unsigned wrap is defined, but the u64 loop is guarded the same
+// way for symmetry.
+
+/// i64 min. `0 - 9223372036854775808` does not compile ("too large for type I64") — the literal is
+/// read before the negation — so it is built one below the max.
+i64_min (): I64 = (0 - 9223372036854775807) - 1
+
+type IntAcc =
+    ok: Bool
+    i: I64
+    u: U64
+
+impl copy_intacc: Copy IntAcc with (.*) = deref
+
+/// The digits of `[start, end)` accumulated **negatively**: `acc = acc*10 - digit`.
+///
+/// Downward, not upward, and that is the whole trick. The negative i64 range is one wider than the
+/// positive one, so accumulating toward i64::MIN lets -9223372036854775808 — whose magnitude does
+/// *not* fit a positive i64 — fall out of the same loop as everything else, with no special case
+/// and no unsigned detour. (The classic bug this avoids: parse the magnitude, then negate.)
+///
+/// `ok = false` means the negative i64 range overflowed, and the caller moves down the tower.
+acc_i64 (b: ref ByteSlice) (start: Usz) (end: Usz): IntAcc =
+    lo = i64_min ()
+    var acc: I64 = 0
+    var i = start
+    var ok = true
+    while ok and i < end do
+        dg: I64 = I64 (bs_get b i - 48)
+        // Pre-multiplication: acc*10 must not step below i64::MIN. `lo / 10` truncates toward
+        // zero, so -922337203685477580 is the last value that survives the multiply.
+        if acc < lo / 10 then
+            ok := false
+        else
+            acc := acc * 10
+            // Pre-subtraction: acc - dg must not step below i64::MIN.
+            if acc < lo + dg then
+                ok := false
+            else
+                acc := acc - dg
+                i += 1usz
+    IntAcc ok acc 0
+
+/// The same, upward, on U64 — reached only for a *positive* integer that overflowed the i64 range.
+acc_u64 (b: ref ByteSlice) (start: Usz) (end: Usz): IntAcc =
+    hi: U64 = 18446744073709551615
+    var acc: U64 = 0
+    var i = start
+    var ok = true
+    while ok and i < end do
+        d32 = bs_get b i - 48
+        di: I64 = I64 d32
+        dg: U64 = transmute di      // 0..9; U8 -> U64 is not a cast this compiler has (§10)
+        if acc > hi / 10 then
+            ok := false
+        else
+            acc := acc * 10
+            if acc > hi - dg then
+                ok := false
+            else
+                acc := acc + dg
+                i += 1usz
+    IntAcc ok 0 acc
+
+// --- the f64 path -----------------------------------------------------------------------------
+
+/// Parse the exact bytes of a JSON number lexeme to a correctly-rounded F64.
+///
+/// `ok = false` is unreachable from inside the library: by the time `num_value` calls this, the
+/// lexer has enforced JSON's number grammar, which is a strict subset of what `f64::from_str`
+/// accepts (that would also take `inf`, `+5`, `.5`). The flag exists for *external* callers of
+/// this seam — J0's hello-test feeds it garbage on purpose — and so that a lexer bug surfaces as
+/// something other than a silent 0.0.
+///
+/// An overflowing but finite lexeme (`1e309`) is a *successful* parse returning inf — `num_value`
+/// turns that into `ek_number_range` (D4). Underflow to 0.0 is correct rounding, not an error.
+num_f64_from_bytes (b: ref ByteSlice): F64Parse =
+    ok_out: Ptr I32 = malloc 4usz
+    ptr_store ok_out 0
+    v = jsn_f64_from_str b.data b.len ok_out
+    ok = deref_ptr ok_out
+    free ok_out
+    F64Parse (ok == 1) v
+
+/// Format a finite F64 as the shortest string that round-trips back to the same bits, always
+/// containing a `.` or an `e` so it re-parses as a float and not an integer (D11).
+///
+/// This is the **two-call pattern**: the shim always returns the length it needs, and copies only
+/// if the buffer is big enough — so ask with no buffer, allocate, then ask again. The returned
+/// String owns the buffer.
+num_f64_to_string (v: F64): String =
+    len = jsn_f64_to_str v (null ()) 0usz
+    buf: Ptr U8 = malloc len
+    jsn_f64_to_str v buf len
+    String.from_parts (transmute buf) (U32 len)
+
+/// The lexeme, straight to the shim: a pointer *into the input* and a length. No copy, no
+/// NUL-termination, no trimming — which is why an 8000-digit number costs no allocation here.
+num_f64_lexeme (d: mut JsonDoc) (b: ref ByteSlice) (start: Usz) (end: Usz): Result U32 JsonErr =
+    sub = byteslice (offset b.data start) (end - start)
+    p = num_f64_from_bytes (ref sub)
+    if not p.ok then
+        // Unreachable unless the lexer and the shim disagree about what a JSON number is. That is
+        // a bug in *us*, not bad input, and it must not be laundered into a parse error — a
+        // rejected `y_` file is a much quieter failure than an abort, and a much worse one.
+        panic "num_value: the lexer accepted a number that f64::from_str rejected"
+    else if not (f64_is_finite p.value) then
+        // Finite lexeme, infinite value: the magnitude is past f64 max (D4). Report it at the
+        // *start* of the lexeme — the byte a human would go look at.
+        Error (json_err (ek_number_range ()) start)
+    else
+        jd_mk_f64 d p.value
+
+// --- the tower ---------------------------------------------------------------------------------
+
+/// A validated number lexeme -> a node in the document. The only entry point the parser uses.
+num_value (d: mut JsonDoc) (b: ref ByteSlice) (t: NumTok): Result U32 JsonErr =
+    if t.saw_frac_or_exp then
+        // A `.` or an exponent makes it a float, even when the value is integral: `1e2` is 100.0,
+        // not 100 (D2). The tag follows the *lexeme*, not the value.
+        num_f64_lexeme d b t.start t.end
+    else
+        // Integer-shaped. The digits start after the '-', if any.
+        digits = if t.saw_minus then t.start + 1usz else t.start
+        a = acc_i64 b digits t.end
+        if not a.ok then
+            if t.saw_minus then
+                // Past i64::MIN: no integer tag can hold it, so it becomes a float.
+                num_f64_lexeme d b t.start t.end
+            else
+                // Past i64::MAX, positive: 9223372036854775808 ..= 18446744073709551615 still has
+                // an exact integer tag. Beyond that, float.
+                u = acc_u64 b digits t.end
+                if u.ok then Ok (jd_mk_u64 d u.u)
+                else num_f64_lexeme d b t.start t.end
+        else if t.saw_minus then
+            if a.i == 0 then
+                // `-0`. An i64 has no signed zero, so the only tag that can hold this number *as
+                // written* is f64, and the shim is what knows to give it back with the sign bit
+                // set (D2). serde_json makes the same call.
+                num_f64_lexeme d b t.start t.end
+            else
+                Ok (jd_mk_i64 d a.i)
+        else if a.i == i64_min () then
+            // The magnitude 9223372036854775808 accumulated fine going *down*, but this lexeme is
+            // positive and 2^63 is one past i64::MAX. It is exactly the bottom of the u64 range.
+            u = acc_u64 b digits t.end
+            if u.ok then Ok (jd_mk_u64 d u.u)
+            else num_f64_lexeme d b t.start t.end
+        else
+            Ok (jd_mk_i64 d (0 - a.i))

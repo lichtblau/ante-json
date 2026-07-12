@@ -1,0 +1,312 @@
+// The serializer: compact + pretty (JSON_PLAN §7.2, decision D11).
+//
+// The contract is the **type-faithful round trip**: whatever comes out re-parses to a value equal
+// to the one that went in, bit for bit — same tags, same payload words (`jd_eq`). Two rules carry
+// most of that weight, and both are about not quietly changing a value's *type*:
+//
+//   * a float always contains a `.` or an `e`. A library that prints `1.0: F64` as `1` turns a
+//     float into an integer on the next parse, silently, and nothing downstream can tell. The shim
+//     appends `.0` when Rust's `Display` produced neither (D11).
+//   * NaN and +-inf are never emitted. They are not JSON; there is no spelling of them that
+//     re-parses. A doc holding one is `ek_not_serializable` — unreachable through `jd_mk_f64` and
+//     the parser, and checked anyway, because the alternative is emitting `inf` and calling it
+//     output.
+//
+// Escaping is the **mandatory set only**: `"`, `\`, and the control bytes 0-31 (the five named
+// ones as `\b` `\t` `\n` `\f` `\r`, the rest as `\u00xx`). Forward slash is *not* escaped — that
+// is a habit from HTML embedding, not a JSON rule. Raw 127 (DEL) is legal and passes through: a
+// favourite trick question, and the corpus asks it. Everything else, including every valid
+// multi-byte UTF-8 sequence, is copied verbatim in bulk runs. The output is valid UTF-8 by
+// construction, because the DOM's strings are (J2's invariant, enforced at every builder).
+//
+// The walk is depth-limited exactly like the parser's, and for the same reason: a *hand-built*
+// document can nest arbitrarily, and a symmetric `ek_depth` beats a C-stack overflow. The parser
+// refuses past 128 and so does this.
+
+import Std.Vec.Vec, empty, push, len, reserve, drop_vec
+import Std.C.malloc, memcpy
+import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_len, bs_get, bs_from_string
+import Local.Util.Unicode.Utf8.Utf8Chars, utf8_chars, utf8_next, utf8_offset
+import Local.Json.Value.JsonDoc, JsonErr, copy_jsonerr, json_err, ek_depth, ek_not_serializable,
+    jt_null, jt_bool, jt_i64, jt_u64, jt_f64, jt_str, jt_arr, jt_obj,
+    jd_tag, jd_as_bool, jd_as_i64, jd_as_u64, jd_as_f64, jd_str,
+    jd_arr_len, jd_arr_get, jd_obj_len, jd_obj_key, jd_obj_val, f64_is_finite
+import Local.Json.Num.num_f64_to_string
+
+export
+    SerOpts, copy_seropts, ser_opts_default, ser_opts,
+    jd_ser, jd_ser_pretty, jd_ser_ascii, jd_ser_with
+
+/// `indent = 0` is compact mode, and compact means **no whitespace at all** — not "a bit less".
+/// `ascii_only` escapes every non-ASCII scalar as `\uXXXX` (the stretch mode; see `ser_string`).
+type SerOpts =
+    indent: I32
+    max_depth: I32
+    ascii_only: Bool
+
+impl copy_seropts: Copy SerOpts with (.*) = deref
+
+ser_opts_default (): SerOpts = SerOpts 0 128 false
+ser_opts (indent: I32) (max_depth: I32) (ascii_only: Bool): SerOpts =
+    SerOpts indent max_depth ascii_only
+
+/// The output buffer plus the one error the walk can hit, carried rather than returned.
+///
+/// Why not a `Result` at every level: a `match` used as a *statement* swallows the statements that
+/// follow it into its last arm (AGENTS.md — J3 lost an afternoon to it). A walker threading
+/// `Result` through a loop is exactly the shape that trips over that. So the walk returns `Unit`,
+/// checks `ok` on entry, and `jd_ser_with` turns the state into a `Result` once, at the end.
+type Ser =
+    out: Vec U8
+    opts: SerOpts
+    err: JsonErr
+    ok: Bool
+
+impl drop_ser: Drop Ser with
+    drop (s: mut Ser) = Drop.drop (mut s.out)
+
+fail (s: mut Ser) (kind: I32): Unit =
+    s.err := json_err kind 0usz
+    s.ok := false
+
+// --- entry points -------------------------------------------------------------------------------
+
+/// Compact: no whitespace anywhere, never a BOM.
+jd_ser (d: ref JsonDoc) (id: U32): Result String JsonErr = jd_ser_with d id (ser_opts_default ())
+
+/// Pretty: cosmetic only. It must satisfy the *identical* round-trip property, which is why the
+/// property lane runs a subset of every generated document through it.
+jd_ser_pretty (d: ref JsonDoc) (id: U32) (indent: I32): Result String JsonErr =
+    jd_ser_with d id (SerOpts indent 128 false)
+
+/// Pure-ASCII output: every non-ASCII scalar escaped, astral scalars as a surrogate *pair*.
+jd_ser_ascii (d: ref JsonDoc) (id: U32): Result String JsonErr =
+    jd_ser_with d id (SerOpts 0 128 true)
+
+jd_ser_with (d: ref JsonDoc) (id: U32) (o: SerOpts): Result String JsonErr =
+    var s = Ser (Vec.empty ()) o (json_err 0 0usz) true
+    ser_value d (mut s) id 0
+    if not s.ok then Error s.err
+    else Ok (vec_to_string (ref s.out))
+
+/// The bytes as an owned String. Copied out rather than handing over the Vec's buffer: a Vec's
+/// allocation is a capacity, not a length, and `String` owns exactly what it is told it owns.
+vec_to_string (v: ref Vec U8): String =
+    n = v.len ()
+    buf: Ptr Char = malloc (n + 1usz)
+    if n > 0usz then
+        ignore (memcpy (transmute buf : Ptr U8) v.data n)
+    String.from_parts buf (U32 n)
+
+// --- the walk -----------------------------------------------------------------------------------
+
+ser_value (d: ref JsonDoc) (s: mut Ser) (id: U32) (depth: I32): Unit =
+    if s.ok then
+        t = jd_tag d id
+        if t == jt_null () then push_lit s (ref "null")
+        else if t == jt_bool () then
+            if jd_as_bool d id then push_lit s (ref "true")
+            else push_lit s (ref "false")
+        else if t == jt_i64 () then push_i64 s (jd_as_i64 d id)
+        else if t == jt_u64 () then push_u64 s (jd_as_u64 d id)
+        else if t == jt_f64 () then ser_f64 s (jd_as_f64 d id)
+        else if t == jt_str () then ser_string s (jd_str d id)
+        else if t == jt_arr () then ser_arr d s id depth
+        else if t == jt_obj () then ser_obj d s id depth
+        else fail s (ek_not_serializable ())        // an unknown tag: a corrupted document
+
+ser_arr (d: ref JsonDoc) (s: mut Ser) (id: U32) (depth: I32): Unit =
+    if depth >= s.opts.max_depth then fail s (ek_depth ())
+    else
+        n = jd_arr_len d id
+        push_byte s 91                              // '['
+        // An empty array stays inline in pretty mode: `[]`, never `[\n]`.
+        if n == 0usz then push_byte s 93
+        else
+            var i = 0usz
+            while s.ok and i < n do
+                if i > 0usz then push_byte s 44     // ','
+                newline_indent s (depth + 1)
+                ser_value d s (jd_arr_get d id i) (depth + 1)
+                i += 1usz
+            if s.ok then
+                newline_indent s depth
+                push_byte s 93                      // ']'
+
+ser_obj (d: ref JsonDoc) (s: mut Ser) (id: U32) (depth: I32): Unit =
+    if depth >= s.opts.max_depth then fail s (ek_depth ())
+    else
+        n = jd_obj_len d id
+        push_byte s 123                             // '{'
+        if n == 0usz then push_byte s 125
+        else
+            var i = 0usz
+            while s.ok and i < n do
+                if i > 0usz then push_byte s 44
+                newline_indent s (depth + 1)
+                // Insertion order, duplicates included, exactly as stored (D7). The DOM preserves
+                // what the input said and so does the output.
+                ser_string s (jd_obj_key d id i)
+                push_byte s 58                      // ':'
+                if s.opts.indent > 0 then push_byte s 32
+                ser_value d s (jd_obj_val d id i) (depth + 1)
+                i += 1usz
+            if s.ok then
+                newline_indent s depth
+                push_byte s 125                     // '}'
+
+/// Newline + `indent * depth` spaces — nothing at all in compact mode, which is the whole of the
+/// difference between the two modes.
+newline_indent (s: mut Ser) (depth: I32): Unit =
+    if s.opts.indent > 0 then
+        push_byte s 10                              // '\n'
+        var i = 0
+        n = s.opts.indent * depth
+        while i < n do
+            push_byte s 32                          // ' '
+            i += 1
+
+// --- strings ------------------------------------------------------------------------------------
+
+/// The escapable set, and nothing more (JSON_PLAN §7.2). In `ascii_only` mode every byte >= 128 is
+/// escapable too — that is the only difference between the modes.
+needs_escape (s: ref Ser) (c: I32): Bool =
+    c == 34 or c == 92 or c < 32 or (s.opts.ascii_only and c >= 128)
+
+ser_string (s: mut Ser) (body: ref String): Unit =
+    b = bs_from_string body
+    n = bs_len (ref b)
+    push_byte s 34                                  // '"'
+
+    // Two states, like the parser's string scanner: a **verbatim run**, bulk-copied in one memcpy,
+    // and an escape. Pushing byte-at-a-time would be the accidental quadratic the plan warns about
+    // on a large document made mostly of ordinary text — which is to say, on every real document.
+    var run = 0usz
+    var i = 0usz
+    while i < n do
+        c = bs_get (ref b) i
+        if not (needs_escape s c) then i += 1usz
+        else
+            push_span s (ref b) run i
+            if c >= 128 then i := push_escaped_scalar s (ref b) i    // ascii_only only
+            else
+                push_escape s c
+                i += 1usz
+            run := i
+    push_span s (ref b) run n
+
+    push_byte s 34
+
+/// The bulk-copy of `[from, to)`. The same idiom the parser uses to fill its scratch: reserve, one
+/// memcpy, bump the length.
+push_span (s: mut Ser) (b: ref ByteSlice) (from: Usz) (to: Usz): Unit =
+    n = to - from
+    if n > 0usz then
+        s.out.reserve n
+        ignore (memcpy (offset s.out.data s.out.len) (offset b.data from) n)
+        s.out.len := s.out.len + n
+
+/// One escapable byte < 128.
+push_escape (s: mut Ser) (c: I32): Unit =
+    push_byte s 92                                  // '\'
+    if c == 34 then push_byte s 34                  // \"
+    else if c == 92 then push_byte s 92             // \\
+    else if c == 8 then push_byte s 98              // \b
+    else if c == 9 then push_byte s 116             // \t
+    else if c == 10 then push_byte s 110            // \n
+    else if c == 12 then push_byte s 102            // \f
+    else if c == 13 then push_byte s 114            // \r
+    else
+        // Every other control byte: \u00xx, lowercase hex. (`\u0000` is legal JSON and this is how
+        // it comes back out.)
+        push_byte s 117                             // 'u'
+        push_byte s 48
+        push_byte s 48
+        push_hex_digit s (c / 16)
+        push_hex_digit s (c % 16)
+
+push_hex_digit (s: mut Ser) (v: I32): Unit =
+    if v < 10 then push_byte s (48 + v)             // '0'..'9'
+    else push_byte s (87 + v)                       // 'a'..'f'  (97 - 10)
+
+/// `ascii_only`: escape the scalar starting at `i` and return the index just past it.
+///
+/// This is the one place in the library that *produces* surrogates — an astral scalar has no
+/// single `\uXXXX` spelling, so it is emitted as the pair JSON's escape syntax was built around.
+/// Decoding is the vendored replacing decoder, which is safe here precisely because it can never
+/// fire: DOM strings are valid UTF-8 by invariant, so there is nothing for it to replace.
+push_escaped_scalar (s: mut Ser) (b: ref ByteSlice) (i: Usz): Usz =
+    var chars = utf8_chars (byteslice b.data (bs_len b)) i
+    match utf8_next (mut chars)
+    | None ->
+        // Unreachable: `i < n` and the body is valid UTF-8.
+        fail s (ek_not_serializable ())
+        i + 1usz
+    | Some cp ->
+        if cp < 65536 then push_u16_escape s cp
+        else
+            // U+10000..U+10FFFF -> surrogate pair.
+            v = cp - 65536
+            push_u16_escape s (55296 + v / 1024)     // high: D800 + v/0x400
+            push_u16_escape s (56320 + v % 1024)     // low:  DC00 + v%0x400
+        utf8_offset (ref chars)
+
+/// `\uXXXX`, lowercase hex, for a value below 65536.
+push_u16_escape (s: mut Ser) (v: I32): Unit =
+    push_byte s 92                                  // '\'
+    push_byte s 117                                 // 'u'
+    push_hex_digit s (v / 4096 % 16)
+    push_hex_digit s (v / 256 % 16)
+    push_hex_digit s (v / 16 % 16)
+    push_hex_digit s (v % 16)
+
+// --- numbers ------------------------------------------------------------------------------------
+
+/// i64, sign then magnitude — and the magnitude is computed in **U64**, on purpose.
+///
+/// `0 - v` on I64 is the classic formatting bug: it overflows for i64::MIN, whose magnitude does
+/// not fit a positive i64 (this is the same asymmetry J4's parser sidesteps by accumulating
+/// negatively). Two's complement in unsigned arithmetic has no such hole — `0 - bits` wraps, which
+/// is defined for U64 — so i64::MIN prints as -9223372036854775808 without a special case.
+push_i64 (s: mut Ser) (v: I64): Unit =
+    bits: U64 = transmute v
+    if v < 0 then
+        push_byte s 45                              // '-'
+        push_u64 s (0 - bits)
+    else push_u64 s bits
+
+/// u64 as decimal digits. There is no `Cast U64 String` and only I32 interpolates into "${...}"
+/// (JSON_PLAN §10), so this is a div/mod-10 loop — highest power of ten first, then walk down, so
+/// no reversal and no scratch buffer. `0` correctly yields a single "0".
+push_u64 (s: mut Ser) (v: U64): Unit =
+    var scale: U64 = 1
+    var x = v
+    while x >= 10 do
+        scale := scale * 10
+        x := x / 10
+    var d = scale
+    while d > 0 do
+        digit = (v / d) % 10
+        s.out.push (U8 (48 + digit))
+        d := d / 10
+
+/// f64 through the shim: shortest round-trip, always containing a `.` or an `e`.
+///
+/// The finiteness check is defense in depth — `jd_mk_f64` rejects NaN/inf at the door and the
+/// parser turns an overflowing lexeme into `ek_number_range` (D4), so this can only fire on a
+/// document that was hand-built past its own builders. When it does, it is an error, not `inf`:
+/// there is no spelling of infinity that re-parses as JSON, and emitting one would produce output
+/// that looks fine and is not.
+ser_f64 (s: mut Ser) (v: F64): Unit =
+    if not (f64_is_finite v) then fail s (ek_not_serializable ())
+    else
+        var text = num_f64_to_string v
+        b = bs_from_string (ref text)
+        push_span s (ref b) 0usz (bs_len (ref b))
+        Drop.drop (mut text)
+
+push_byte (s: mut Ser) (c: I32): Unit = s.out.push (U8 (Usz c))
+
+push_lit (s: mut Ser) (lit: ref String): Unit =
+    b = bs_from_string lit
+    push_span s (ref b) 0usz (bs_len (ref b))

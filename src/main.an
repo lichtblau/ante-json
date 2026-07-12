@@ -1,0 +1,178 @@
+// The project's single `main` — and it IS the test runner (JSON_PLAN §8.1).
+//
+// An Ante project has exactly one `main`, hardcoded at `src/main.an`, and eagerly type-checks
+// every .an file under src/ whether or not main imports it. So a library cannot be compiled in
+// isolation: it must live in a project that has a `main`. Here that main is the test runner,
+// which is exactly the development loop we want — `./run.sh` builds the library and runs every
+// lane against it in one step.
+//
+// Nothing under `src/Json/` or `src/Util/` may import `Local.Tests.*`, and this file must never
+// become a back door for it: the firewall grep in run.sh fails the build if it happens. That is
+// what keeps the library liftable into an application tree, whole and unedited (Appendix A).
+//
+// Modes:
+//   (no args)          run the full suite; exit non-zero if any check failed
+//   parse-one <file>   parse one file, print OK/ERR, free, exit 0 — the replay path for a preserved
+//                      fuzz case (`tests/fuzz-failures/*.json`). Always exits 0, so a crash reads as
+//                      a crash and not as a verdict.
+//
+//   The differential modes (J1, J4, J5, J7) exist because their answers have to be compared against
+//   Rust, and run.sh is what does the comparing. Each writes a file of verdict lines in the oracle's
+//   own format, so the comparison is a plain `diff` and a disagreement names itself:
+//
+//   utf8-corpus <manifest> <out>              our UTF-8 verdict for every file in the corpus
+//   utf8-random <seed> <n> <batch> <out>      n seeded random byte strings: the cases (for
+//                                             `json-oracle utf8batch`) and our verdicts
+//   parse-corpus <manifest> <out>             our PARSE verdict for every file in the corpus (J4):
+//                                             `<path> OK` / `<path> ERR <kind> <offset>`
+//   ser-corpus <manifest> <outdir>            J5: re-serialize every y_ file (compact, pretty and
+//                                             ascii) into outdir, for `json-oracle compare`
+//   roundtrip <seed> <count>                  J5: replay the round-trip property lane at a seed
+//   fuzz <seed> <n> <manifest> <outdir>       J7: n mutated corpus files, parsed in-process. Writes
+//                                             the cases (for `json-oracle parsebatch`), our verdicts,
+//                                             and the case currently under the parser
+//   fuzz-case <batch> <index> <out>           J7: extract one case from a batch file — how a diff
+//                                             line becomes a preserved, replayable case
+//
+// **Exit codes are part of the fuzz lane's contract.** Every mode above exits 0 on success and 2
+// when it could not run at all (an unreadable manifest, an unwritable file). It never exits 1. So a
+// nonzero exit that is not 2 can only be the *parser* dying — a segfault, an abort, an ASan finding
+// or a leak — which is exactly the distinction the fuzz lane is built to make.
+
+import Std.C
+import Std.Vec.Vec, len, push, empty, drop_vec
+import Std.String.eq_string
+import Std.C.exit
+import Local.Tests.Runner.TestReport, report_new, report_finish
+import Local.Tests.HelloTests.hello_suite
+import Local.Tests.Utf8Tests.utf8_suite, utf8_corpus_verdicts, utf8_random_sweep
+import Local.Tests.ValueTests.value_suite
+import Local.Tests.ParseTests.parse_suite, parse_file_verdict, parse_corpus_verdicts
+import Local.Tests.NumTests.num_suite
+import Local.Tests.SerTests.ser_suite, ser_roundtrip_sweep, ser_corpus
+import Local.Tests.Fuzz.fuzz_sweep, fuzz_extract
+import Local.Json.Parse.parse_opts_default
+import Local.Tests.Text.parse_u64
+import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes
+
+// --- argv (see Std.Env.args, and pc's Backend/AppConfig.an) ------------------------------------
+ante_get_argc = extern "ante_get_argc": fn Unit -> I32
+ante_get_argv = extern "ante_get_argv": fn Unit -> Ptr (Ptr Char)
+
+program_args (): Vec String =
+    n = ante_get_argc ()
+    argv = ante_get_argv ()
+    var out: Vec String = Vec.empty ()
+    var i = 0
+    while i < n do
+        p: Ptr Char = argv.[Usz i]
+        cstr = C.String p
+        clen = U32 (C.strlen cstr)
+        out.push (String p (null ()) clen 0)
+        i += 1
+    out
+
+/// Borrow one argument without moving it out of the Vec.
+arg_ref (v: ref Vec String) (i: Usz): ref String = transmute (offset v.data i)
+
+/// One file in, one word out. The output vocabulary is exactly `OK` / `ERR` — J6 diffs it against
+/// `json-oracle parse`, so anything else here would read as a disagreement.
+///
+/// Always exits 0, even on a rejection: a crash must read as a crash, not as a verdict. That is
+/// the whole point of the mode, and it is why the fuzz driver can tell "we disagreed with serde"
+/// apart from "we died".
+parse_one (path: ref String): Unit =
+    f = corpus_load path
+    if not (corpus_ok (ref f)) then
+        println "ERR"
+    else
+        // J4 makes the *values* real; the verdict is already the real thing.
+        if parse_file_verdict (corpus_bytes (ref f)) (parse_opts_default ()) then println "OK"
+        else println "ERR"
+    corpus_free (ref f)
+
+/// The property lane's defaults. Seeded and printed, like every random lane here: a failure that
+/// cannot be replayed is a rumour. `ante-json roundtrip <seed> <n>` replays one exactly.
+ser_seed (): U64 = 20260711
+ser_count (): U64 = 10000
+
+run_suite (): Unit =
+    println "ante-json — J0 scaffolding + J1 UTF-8 + J2 DOM + J3 parser + J4 numbers + J5 serializer"
+    var r = report_new ()
+    hello_suite (mut r)
+    utf8_suite (mut r)
+    value_suite (mut r)
+    parse_suite (mut r)
+    num_suite (mut r)
+    ser_suite (mut r) (ser_seed ()) (ser_count ())
+    report_finish (ref r)   // never returns: exits 0 if every check passed, 1 otherwise
+
+/// Exit 0 on success, **2** on failure — run.sh treats these modes as build steps, and the 2 is
+/// load-bearing for the fuzz lane: a mode that could not run says so with a 2, so every *other*
+/// nonzero exit belongs to the parser dying (see the header).
+exit_ok (ok: Bool): Unit =
+    if ok then exit 0 else exit 2
+
+main () =
+    var args = program_args ()
+    argc = args.len ()
+    cmd = if argc >= 2usz then arg_ref (ref args) 1usz else ref ""
+
+    // The arg Strings borrow argv (null refcount), so dropping the Vec frees only its own buffer.
+    // Still worth doing: the asan lane runs with leak detection ON, and a runner that leaks has no
+    // standing to hold the library to a stricter rule than it keeps itself.
+    if cmd == "parse-one" and argc >= 3usz then
+        parse_one (arg_ref (ref args) 2usz)
+        Drop.drop (mut args)
+        exit 0
+    else if cmd == "utf8-corpus" and argc >= 4usz then
+        ok = utf8_corpus_verdicts (arg_ref (ref args) 2usz) (arg_ref (ref args) 3usz)
+        Drop.drop (mut args)
+        exit_ok ok
+    else if cmd == "parse-corpus" and argc >= 4usz then
+        ok = parse_corpus_verdicts (arg_ref (ref args) 2usz) (arg_ref (ref args) 3usz)
+        Drop.drop (mut args)
+        exit_ok ok
+    else if cmd == "ser-corpus" and argc >= 4usz then
+        ok = ser_corpus (arg_ref (ref args) 2usz) (arg_ref (ref args) 3usz)
+        Drop.drop (mut args)
+        exit_ok ok
+    else if cmd == "roundtrip" and argc >= 4usz then
+        // Replay the property lane at a given seed — the whole reason the seed is printed.
+        seed = parse_u64 (arg_ref (ref args) 2usz)
+        count = parse_u64 (arg_ref (ref args) 3usz)
+        var r = report_new ()
+        ser_roundtrip_sweep (mut r) seed count
+        Drop.drop (mut args)
+        report_finish (ref r)
+    else if cmd == "utf8-random" and argc >= 6usz then
+        seed = parse_u64 (arg_ref (ref args) 2usz)
+        count = parse_u64 (arg_ref (ref args) 3usz)
+        ok = utf8_random_sweep seed count (arg_ref (ref args) 4usz) (arg_ref (ref args) 5usz)
+        Drop.drop (mut args)
+        exit_ok ok
+    else if cmd == "fuzz" and argc >= 6usz then
+        seed = parse_u64 (arg_ref (ref args) 2usz)
+        count = parse_u64 (arg_ref (ref args) 3usz)
+        ok = fuzz_sweep seed count (arg_ref (ref args) 4usz) (arg_ref (ref args) 5usz)
+        Drop.drop (mut args)
+        exit_ok ok
+    else if cmd == "fuzz-case" and argc >= 5usz then
+        index = parse_u64 (arg_ref (ref args) 3usz)
+        ok = fuzz_extract (arg_ref (ref args) 2usz) index (arg_ref (ref args) 4usz)
+        Drop.drop (mut args)
+        exit_ok ok
+    else if argc >= 2usz then
+        println "usage: ante-json [parse-one <file>]"
+        println "                 [parse-corpus <manifest> <out>]"
+        println "                 [ser-corpus <manifest> <outdir>]"
+        println "                 [roundtrip <seed> <count>]"
+        println "                 [utf8-corpus <manifest> <out>]"
+        println "                 [utf8-random <seed> <count> <batch> <out>]"
+        println "                 [fuzz <seed> <count> <manifest> <outdir>]"
+        println "                 [fuzz-case <batch> <index> <out>]"
+        Drop.drop (mut args)
+        exit 2
+    else
+        Drop.drop (mut args)
+        run_suite ()

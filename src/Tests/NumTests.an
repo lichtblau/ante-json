@@ -1,0 +1,104 @@
+// J4 — number semantics. TEST-ONLY (`Local.Tests.*`).
+//
+// One lane, one file: every row of `tests/corpus/numbers.txt` is parsed as a document and its node
+// is compared **bit for bit** against the expected tag and payload word. Not `==` on doubles —
+// bits. A one-ulp rounding error compares equal to nothing and prints as the same 17 digits; the
+// only way to see it is to look at the 64 bits, which is exactly why the vector file carries them.
+//
+// The vectors are generated (`python3 scripts/gen-numbers.py`) from a correctly-rounded reference
+// that is not the one we use — CPython's dtoa, against Rust's dec2flt in the shim — and every row
+// is cross-checked against serde_json. That is what makes this a differential rather than a
+// screenshot of our own output. The generator's header comment has the full story, including the
+// six vectors where serde's *default* float parsing is off by an ulp (D3, §6.2).
+//
+// The three things this lane pins that nothing else can:
+//   * the tag boundaries (i64 | u64 | f64), including the four values around i64::MAX and u64::MAX
+//   * the exact bits, including the subnormal halfway pair and both sides of DBL_MAX
+//   * `ek_number_range` for a finite lexeme whose value is not finite (D4)
+
+import Std.Vec.Vec, empty, push, len, drop_vec
+import Local.Tests.Runner.TestReport, check, check_cases, section
+import Local.Tests.Corpus.corpus_lines, line_ref
+import Local.Tests.Text.parse_u64_range, field_end, u64_string
+import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, err_kind,
+    ek_number_range, jt_i64, jt_u64, jt_f64, jd_tag, jd_payload
+import Local.Json.Parse.parse_opts_default, jd_parse
+import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_from_string, bs_len, bs_get
+
+export num_suite
+
+/// `RANGE` in the tag column — the row must be *rejected*, with `ek_number_range`. -1 is not a tag
+/// any node can carry, which is the point: it cannot be confused with one.
+tag_range (): I32 = 0 - 1
+
+/// The tag column, as the I32 the DOM uses. Compared on the first byte plus the length, which is
+/// exact for this alphabet: i64 / u64 / f64 / RANGE.
+tag_code (b: ref ByteSlice) (start: Usz) (end: Usz): I32 =
+    c = bs_get b start
+    if end - start == 3usz and c == 105 then jt_i64 ()        // 'i'
+    else if end - start == 3usz and c == 117 then jt_u64 ()   // 'u'
+    else if end - start == 3usz and c == 102 then jt_f64 ()   // 'f'
+    else tag_range ()                                         // 'RANGE'
+
+num_suite (r: mut TestReport): Unit =
+    section "numbers — every vector in tests/corpus/numbers.txt, bit for bit"
+    var lines = corpus_lines (ref "tests/corpus/numbers.txt")
+    check r "numbers.txt loaded" (lines.len () > 100usz)
+
+    var bad = 0
+    var total = 0
+    var ranges = 0
+    var idx = 0usz
+    while idx < lines.len () do
+        line = line_ref (ref lines) idx
+        b = bs_from_string line
+        n = bs_len (ref b)
+        // '#' is a comment, and the file ends with a newline, so the last line is empty.
+        if n > 0usz and bs_get (ref b) 0usz != 35 then
+            total += 1
+            if tag_code (ref b) (field_end (ref b) 0usz 9 + 1usz)
+                (field_end (ref b) (field_end (ref b) 0usz 9 + 1usz) 9) == tag_range () then
+                ranges += 1
+            if not (check_row r line (ref b) n) then bad += 1
+        idx += 1usz
+
+    check_cases r "every vector converts to the exact tag and the exact 64 bits" bad total
+    check r "the file still carries its RANGE rows (a finite lexeme, an infinite value)" (ranges >= 6)
+    Drop.drop (mut lines)
+
+/// One row: `<lexeme>TAB<tag>TAB<bits>`. The lexeme is fed to the parser *as a whole document* — a
+/// bare number is a legal JSON text (D10), so no wrapper is needed and nothing about the row's
+/// offsets can drift.
+check_row (r: mut TestReport) (line: ref String) (b: ref ByteSlice) (n: Usz): Bool =
+    t1 = field_end b 0usz 9                     // TAB
+    t2 = field_end b (t1 + 1usz) 9
+    want_tag = tag_code b (t1 + 1usz) t2
+    want_bits = parse_u64_range b (t2 + 1usz) n
+
+    lexeme = byteslice b.data t1
+    match jd_parse lexeme (parse_opts_default ())
+    | Error e ->
+        got = err_kind (ref e)
+        if want_tag == tag_range () and got == ek_number_range () then true
+        else
+            check r "vector rejected" false
+            print "        "
+            print line
+            println "  -> rejected with kind ${got}"
+            false
+    | Ok (doc, root) ->
+        // A `match`-destructured binding is not an owned local: no auto-drop, so free it by hand
+        // or the whole lane leaks under ASan (AGENTS.md).
+        got_tag = jd_tag (ref doc) root
+        got_bits = jd_payload (ref doc) root
+        jd_free doc
+        if want_tag != tag_range () and got_tag == want_tag and got_bits == want_bits then true
+        else
+            check r "vector converted" false
+            print "        "
+            print line
+            var gb = u64_string got_bits
+            print "  -> tag ${got_tag}, bits "
+            println gb
+            Drop.drop (mut gb)
+            false

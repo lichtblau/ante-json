@@ -1,0 +1,82 @@
+// The assert/report helpers every lane reports through — TEST-ONLY (`Local.Tests.*`).
+//
+// Deliberately tiny and dependency-free. A lane threads one `TestReport` through its checks and
+// `report_finish` decides the process exit status, because the only thing run.sh trusts is the
+// runner's exit code (`ante build` itself exits 0 even when it produced no binary — JSON_PLAN §10).
+
+import Std.C.exit
+import Std.String.eq_string   // `==` on Strings needs the impl imported BY NAME (JSON_PLAN §10)
+
+export
+    TestReport, report_new, check, check_i32, check_usz, check_str, check_cases,
+    report_failed, report_passed, report_finish, section
+
+type TestReport =
+    passed: I32
+    failed: I32
+
+report_new (): TestReport = TestReport 0 0
+
+report_passed (r: ref TestReport): I32 = r.passed
+report_failed (r: ref TestReport): I32 = r.failed
+
+/// A named heading in the output. Lanes get long; this is what makes a failure locatable.
+section (name: String): Unit =
+    print "-- "
+    println name
+
+/// The workhorse: record a named boolean assertion.
+check (r: mut TestReport) (name: String) (cond: Bool): Unit =
+    if cond then
+        r.passed += 1
+        print "   ok   "
+        println name
+    else
+        r.failed += 1
+        print "   FAIL "
+        println name
+
+/// Same, but prints both values when they differ — the difference between "an assert failed" and
+/// "I know what to go fix". (Only *signed* ints interpolate into "${...}" — JSON_PLAN §10.)
+check_i32 (r: mut TestReport) (name: String) (got: I32) (want: I32): Unit =
+    if got == want then check r name true
+    else
+        check r name false
+        println "        got ${got}, want ${want}"
+
+check_usz (r: mut TestReport) (name: String) (got: Usz) (want: Usz): Unit =
+    check_i32 r name (I32 (I64 got)) (I32 (I64 want))
+
+check_str (r: mut TestReport) (name: String) (got: ref String) (want: ref String): Unit =
+    if got == want then check r name true
+    else
+        check r name false
+        print "        got "
+        print got
+        print ", want "
+        println want
+
+/// One assertion standing for a whole generated sweep: `failures` of `total` cases. The sweeps
+/// run to thousands of cases, and a runner that prints a line each is a runner nobody reads — so
+/// the sweep prints only its failures (in full, with the offending bytes) and reports the count.
+check_cases (r: mut TestReport) (name: String) (failures: I32) (total: I32): Unit =
+    if failures == 0 then
+        r.passed += 1
+        print "   ok   "
+        print name
+        println " (${total} cases)"
+    else
+        r.failed += 1
+        print "   FAIL "
+        print name
+        println " (${failures} of ${total} cases)"
+
+/// Print the tally and exit: 0 if everything passed, 1 otherwise. Never returns.
+report_finish (r: ref TestReport): Unit =
+    total = r.passed + r.failed
+    if r.failed == 0 then
+        println "PASS ${total} checks"
+        exit 0
+    else
+        println "FAIL ${r.failed} of ${total} checks"
+        exit 1

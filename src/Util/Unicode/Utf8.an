@@ -1,0 +1,107 @@
+// Port of util/src/unicode/utf8.rs — an iterator over UTF-8 codepoints in an
+// unsanitized byte slice, replacing invalid sequences with U+FFFD, following
+// ICU's `U8_NEXT_OR_FFFD` bitmask approach (WHATWG error-recovery compatible).
+//
+// Ante's `Char` is a single byte, so — unlike Rust's `char` — `next` yields a
+// codepoint as an `I32` (a Unicode scalar value, 0..0x10FFFF). U+FFFD is 65533.
+// The bit tricks in `next_slow` become div/mod and `band` (I32); the two small
+// lead/trail validation tables are inlined as `Array 16 I32`.
+
+import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_is_empty, bs_get
+
+export
+    Utf8Chars, utf8_chars, utf8_source, utf8_is_empty, utf8_len,
+    utf8_offset, utf8_seek, utf8_has_next, utf8_next, fffd
+
+fffd (): I32 = 65533  // U+FFFD REPLACEMENT CHARACTER
+
+type Utf8Chars =
+    source: ByteSlice
+    offset: Usz
+
+impl copy_utf8chars: Copy Utf8Chars with (.*) = deref
+
+utf8_chars (source: ByteSlice) (offset: Usz): Utf8Chars = Utf8Chars source offset
+
+utf8_source (c: ref Utf8Chars): ByteSlice = deref c.source
+utf8_is_empty (c: ref Utf8Chars): Bool = bs_is_empty c.source
+utf8_len (c: ref Utf8Chars): Usz = bs_len c.source
+utf8_offset (c: ref Utf8Chars): Usz = c.offset
+utf8_seek (c: mut Utf8Chars) (offset: Usz): Unit =
+    c.offset := offset
+utf8_has_next (c: ref Utf8Chars): Bool = c.offset < bs_len c.source
+
+byte_at (c: ref Utf8Chars) (i: Usz): I32 = bs_get c.source i
+
+// LEAD_TRAIL1_BITS[E0..EF] for the second byte of a 3-byte sequence:
+// 1<<4 (0x80-9F), 1<<5 (0xA0-BF), both = 48.
+lead_trail1_bits: Array 16 I32 = [32, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 16, 48, 48]
+// TRAIL1_LEAD_BITS[t>>4] for the second byte of a 4-byte sequence.
+trail1_lead_bits: Array 16 I32 = [0, 0, 0, 0, 0, 0, 0, 0, 30, 15, 15, 15, 0, 0, 0, 0]
+
+lt1 (i: I32): I32 = deref (array_get (ref lead_trail1_bits) (transmute (Isz i) : Usz))
+tl1 (i: I32): I32 = deref (array_get (ref trail1_lead_bits) (transmute (Isz i) : Usz))
+
+pow2i (k: I32): I32 =
+    var r = 1
+    var i = 0
+    while i < k do
+        r := r * 2
+        i += 1
+    r
+
+// The cold, non-ASCII decode path. `c` is the (already-consumed) lead byte;
+// `offset` points just past it. Always returns a codepoint (U+FFFD on error),
+// advancing `offset` past the whole (valid or replaced) sequence.
+next_slow (chars: mut Utf8Chars) (c: I32): I32 =
+    len = bs_len chars.source
+    if chars.offset >= len then return fffd ()
+
+    var cp = c
+
+    if cp < 224 then
+        // UTF8-2 = %xC2-DF UTF8-tail
+        if cp < 194 then return fffd ()
+        cp := band cp 31        // strip 110 prefix (cp & 0x1F)
+        // falls through to the shared final trail byte below
+        ()
+    else if cp < 240 then
+        // UTF8-3
+        cp := band cp 15        // strip 1110 prefix (cp & 0x0F)
+        t = byte_at chars chars.offset
+        if band (lt1 cp) (pow2i (t / 32)) == 0 then return fffd ()
+        cp := cp * 64 + band t 63
+        chars.offset := chars.offset + 1usz
+        if chars.offset >= len then return fffd ()
+    else
+        // UTF8-4
+        cp := band cp 15        // strip 1111 prefix, may be > 4
+        if cp > 4 then return fffd ()
+        t = byte_at chars chars.offset
+        if band (tl1 (t / 16)) (pow2i cp) == 0 then return fffd ()
+        cp := cp * 64 + band t 63
+        chars.offset := chars.offset + 1usz
+        if chars.offset >= len then return fffd ()
+        // second UTF8-tail
+        t2 = byte_at chars chars.offset
+        if t2 < 128 or t2 > 191 then return fffd ()
+        cp := cp * 64 + (t2 - 128)
+        chars.offset := chars.offset + 1usz
+        if chars.offset >= len then return fffd ()
+
+    // shared final UTF8-tail = %x80-BF
+    tf = byte_at chars chars.offset
+    if tf < 128 or tf > 191 then return fffd ()
+    cp := cp * 64 + (tf - 128)
+    chars.offset := chars.offset + 1usz
+    cp
+
+// Returns the next codepoint (as `Some cp`) and advances the offset past it,
+// or `None` at end of input. ASCII is the inline fast path.
+utf8_next (chars: mut Utf8Chars): Maybe I32 =
+    if chars.offset >= bs_len chars.source then None
+    else
+        c = byte_at chars chars.offset
+        chars.offset := chars.offset + 1usz
+        if band c 128 == 0 then Some c            // UTF8-1 = %x00-7F
+        else Some (next_slow chars c)
