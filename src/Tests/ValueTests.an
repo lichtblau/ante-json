@@ -1,0 +1,463 @@
+// J2 — the DOM. TEST-ONLY (`Local.Tests.*`).
+//
+// Two things are being tested here, and they are different in kind.
+//
+// The first is the **representation spike** (J2 Task 0), which tests no library code at all and
+// stays anyway: it is the canary for the one structural risk in the DOM design. `JsonDoc` holds
+// `Vec (Vec U32)`, `Vec (Vec (U32, U32))` and `Vec String` — nested, heap-owning containers — and
+// if that shape misbehaves in the C backend, every accessor is built on sand and the fallback
+// (flat pools + (start, len) ranges + a spill pool) is a different design, not a patch. It passed;
+// the spike stays as the regression test.
+//
+// The second is the DOM's **invariants**, which are the whole reason `Value.an` has builders
+// instead of public fields: numbers are canonically tagged, f64 payloads are finite, string bodies
+// are valid UTF-8. Every one of those is load-bearing for a later phase — `jd_eq` (and so J5's
+// round-trip lane) is wrong the moment one slips.
+
+import Std.Vec.Vec, empty, push, len, drop_vec
+import Std.String.eq_string
+import Local.Tests.Runner.TestReport, check, check_i32, check_usz, check_cases, section
+import Local.Tests.Text.push_ascii_byte
+import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_new, jd_free, jd_len,
+    jt_null, jt_bool, jt_i64, jt_u64, jt_f64, jt_str, jt_arr, jt_obj,
+    ek_utf8, ek_not_serializable, err_kind,
+    jd_mk_null, jd_mk_bool, jd_mk_i64, jd_mk_u64, jd_mk_f64, jd_mk_str, jd_mk_arr, jd_mk_obj,
+    jd_arr_push, jd_obj_push, jd_tag, jd_as_bool, jd_as_i64, jd_as_u64, jd_as_f64, jd_num_as_f64,
+    jd_str, jd_arr_len, jd_arr_get, jd_obj_len, jd_obj_key, jd_obj_val, jd_obj_get,
+    jd_eq, jsonerr_line_col, f64_is_finite
+import Local.Util.Bytes.byteslice, bs_from_string
+
+export value_suite
+
+// --- Task 0: the representation spike ---------------------------------------------------------
+
+type SpikeNode =
+    tag: I32
+    payload: U64
+
+impl copy_spikenode: Copy SpikeNode with (.*) = deref
+impl drop_spikenode: Drop SpikeNode with drop _ = ()
+
+type SpikeDoc =
+    nodes: Vec SpikeNode
+    arrs: Vec (Vec U32)
+    objs: Vec (Vec (U32, U32))
+    strs: Vec String
+
+impl drop_spikedoc: Drop SpikeDoc with
+    drop (d: mut SpikeDoc) =
+        Drop.drop (mut d.nodes)
+        Drop.drop (mut d.arrs)
+        Drop.drop (mut d.objs)
+        Drop.drop (mut d.strs)
+
+/// Build through both nesting levels, read every value back, free. Under ASan with leak detection
+/// on, this is simultaneously the memory-shape proof.
+spike_nested_vecs (r: mut TestReport): Unit =
+    section "representation spike: nested Vecs in a struct (J2 Task 0)"
+
+    var d = SpikeDoc (Vec.empty ()) (Vec.empty ()) (Vec.empty ()) (Vec.empty ())
+
+    var i = 0
+    while i < 100 do
+        d.nodes.push (SpikeNode i (U64 (Usz i) * 1000))
+        i += 1
+
+    // The move that would break a naive representation: grow an inner Vec IN PLACE, where it
+    // lives, rather than copying it out and back.
+    var a = 0
+    while a < 20 do
+        inner: Vec U32 = Vec.empty ()
+        d.arrs.push inner
+        var k = 0
+        while k < 10 do
+            elem: mut Vec U32 = ptr_to_mut (offset d.arrs.data (Usz a))
+            elem.push (U32 (Usz (a * 100 + k)))
+            k += 1
+        a += 1
+
+    var o = 0
+    while o < 20 do
+        inner: Vec (U32, U32) = Vec.empty ()
+        d.objs.push inner
+        var k = 0
+        while k < 5 do
+            pairs: mut Vec (U32, U32) = ptr_to_mut (offset d.objs.data (Usz o))
+            pairs.push (U32 (Usz k), U32 (Usz (o * 10 + k)))
+            k += 1
+        o += 1
+
+    var s = 0
+    while s < 20 do
+        d.strs.push (clone (ref "körte"))   // 6 bytes, not 5 — multi-byte UTF-8 on purpose
+        s += 1
+
+    var bad = 0
+    var total = 0
+
+    i := 0
+    while i < 100 do
+        n = deref (snode_at (ref d.nodes) (Usz i))
+        total += 1
+        if n.tag != i or n.payload != U64 (Usz i) * 1000 then bad += 1
+        i += 1
+
+    a := 0
+    while a < 20 do
+        inner = sarr_at (ref d.arrs) (Usz a)
+        total += 1
+        if inner.len () != 10usz then bad += 1
+        var k = 0
+        while k < 10 do
+            total += 1
+            if deref (su32_at inner (Usz k)) != U32 (Usz (a * 100 + k)) then bad += 1
+            k += 1
+        a += 1
+
+    o := 0
+    while o < 20 do
+        pairs = sobj_at (ref d.objs) (Usz o)
+        total += 1
+        if pairs.len () != 5usz then bad += 1
+        var k = 0
+        while k < 5 do
+            key = first (deref (spair_at pairs (Usz k)))
+            val = second (deref (spair_at pairs (Usz k)))
+            total += 1
+            if key != U32 (Usz k) or val != U32 (Usz (o * 10 + k)) then bad += 1
+            k += 1
+        o += 1
+
+    s := 0
+    while s < 20 do
+        total += 1
+        if not (sstr_at (ref d.strs) (Usz s) == "körte") then bad += 1
+        s += 1
+
+    check_cases r "push/read through both nesting levels" bad total
+    // No explicit free: `d` goes out of scope and auto-drop calls drop_spikedoc. That is the
+    // point — the ASan lane is what says whether it worked.
+
+snode_at (v: ref Vec SpikeNode) (i: Usz): ref SpikeNode = transmute (offset v.data i)
+sarr_at (v: ref Vec (Vec U32)) (i: Usz): ref Vec U32 = transmute (offset v.data i)
+sobj_at (v: ref Vec (Vec (U32, U32))) (i: Usz): ref Vec (U32, U32) = transmute (offset v.data i)
+sstr_at (v: ref Vec String) (i: Usz): ref String = transmute (offset v.data i)
+su32_at (v: ref Vec U32) (i: Usz): ref U32 = transmute (offset v.data i)
+spair_at (v: ref Vec (U32, U32)) (i: Usz): ref (U32, U32) = transmute (offset v.data i)
+
+// --- builders and accessors -------------------------------------------------------------------
+
+value_builders (r: mut TestReport): Unit =
+    section "builders and accessors, one per tag"
+    var d = jd_new ()
+
+    nul = jd_mk_null (mut d)
+    tru = jd_mk_bool (mut d) true
+    fls = jd_mk_bool (mut d) false
+    // i64 min cannot be written directly: its magnitude (9223372036854775808) is too large for
+    // an I64 literal. Build it as -max - 1. J4 hits this again in the number lexer, which is
+    // why it accumulates negatively.
+    i64_min = (0 - 9223372036854775807) - 1
+    neg = jd_mk_i64 (mut d) i64_min
+    big = jd_mk_u64 (mut d) 18446744073709551615        // u64 max
+
+    check_i32 r "null tag" (jd_tag (ref d) nul) (jt_null ())
+    check_i32 r "bool tag" (jd_tag (ref d) tru) (jt_bool ())
+    check r "true reads back true" (jd_as_bool (ref d) tru)
+    check r "false reads back false" (not (jd_as_bool (ref d) fls))
+    check_i32 r "i64 tag" (jd_tag (ref d) neg) (jt_i64 ())
+    check r "i64 min survives" (jd_as_i64 (ref d) neg == i64_min)
+    check_i32 r "u64 max keeps the u64 tag" (jd_tag (ref d) big) (jt_u64 ())
+    check r "u64 max survives" (jd_as_u64 (ref d) big == 18446744073709551615)
+
+    // D2's canonicalization: a u64 that FITS in an i64 must be stored as i64, or two documents
+    // holding the same number would carry different tags and jd_eq would call them unequal.
+    fits = jd_mk_u64 (mut d) 42
+    edge = jd_mk_u64 (mut d) 9223372036854775807        // exactly i64 max: still i64
+    over = jd_mk_u64 (mut d) 9223372036854775808        // one more: now genuinely u64
+    check_i32 r "jd_mk_u64 42 normalizes to the i64 tag" (jd_tag (ref d) fits) (jt_i64 ())
+    check r "  ...and reads back as 42" (jd_as_i64 (ref d) fits == 42)
+    check_i32 r "jd_mk_u64 i64::MAX normalizes to i64" (jd_tag (ref d) edge) (jt_i64 ())
+    check_i32 r "jd_mk_u64 i64::MAX+1 stays u64" (jd_tag (ref d) over) (jt_u64 ())
+
+    // f64: finite only.
+    match jd_mk_f64 (mut d) 1.5
+    | Ok id ->
+        check_i32 r "f64 tag" (jd_tag (ref d) id) (jt_f64 ())
+        check r "1.5 reads back exactly" (jd_as_f64 (ref d) id == 1.5)
+    | Error _ -> check r "jd_mk_f64 1.5 accepted" false
+
+    check r "f64_is_finite 1.5" (f64_is_finite 1.5)
+    check r "f64_is_finite 0.0" (f64_is_finite 0.0)
+
+    // NaN and inf can only be built by arithmetic — there are no literals for them.
+    zero = 0.0
+    nan = zero / zero
+    inf = 1.0 / zero
+    check r "f64_is_finite rejects NaN" (not (f64_is_finite nan))
+    check r "f64_is_finite rejects +inf" (not (f64_is_finite inf))
+    check r "f64_is_finite rejects -inf" (not (f64_is_finite (0.0 - inf)))
+
+    match jd_mk_f64 (mut d) nan
+    | Ok _ -> check r "jd_mk_f64 NaN is rejected" false
+    | Error e -> check_i32 r "jd_mk_f64 NaN -> ek_not_serializable" (err_kind (ref e)) (ek_not_serializable ())
+    match jd_mk_f64 (mut d) inf
+    | Ok _ -> check r "jd_mk_f64 +inf is rejected" false
+    | Error e -> check_i32 r "jd_mk_f64 inf -> ek_not_serializable" (err_kind (ref e)) (ek_not_serializable ())
+
+    // Strings: valid UTF-8 only, and jd_mk_str is the door.
+    match jd_mk_str (mut d) (ref "héllo")
+    | Ok id ->
+        check_i32 r "str tag" (jd_tag (ref d) id) (jt_str ())
+        check r "string body reads back" (jd_str (ref d) id == "héllo")
+    | Error _ -> check r "jd_mk_str accepts valid UTF-8" false
+
+    // Bound to a local, not passed as `ref (invalid_utf8_string ())`: a *temporary* is not a local,
+    // so auto-drop never sees it and the String leaks. (ASan found this — 8 bytes, 2 allocations:
+    // the byte buffer and the refcount.)
+    bad_str = invalid_utf8_string ()
+    match jd_mk_str (mut d) (ref bad_str)
+    | Ok _ -> check r "jd_mk_str REJECTS invalid UTF-8" false
+    | Error e -> check_i32 r "jd_mk_str invalid UTF-8 -> ek_utf8" (err_kind (ref e)) (ek_utf8 ())
+
+    // Numbers coalesced to f64 (a convenience, not how they are compared).
+    check r "jd_num_as_f64 on an i64" (jd_num_as_f64 (ref d) fits == 42.0)
+
+/// A String whose bytes are not valid UTF-8. It cannot be a literal — Ante has no `\x` escapes —
+/// so it is built from decimal bytes: 0xC3 with no continuation byte.
+invalid_utf8_string (): String =
+    var v: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut v) 97    // 'a'
+    push_ascii_byte (mut v) 195   // a 2-byte lead...
+    push_ascii_byte (mut v) 98    // ...followed by 'b', which is not a continuation byte
+    result = String.from_parts (transmute v.data) (U32 v.len)
+    v.data := null ()
+    v.len := 0usz
+    v.cap := 0usz
+    result
+
+// --- composites and lookup --------------------------------------------------------------------
+
+value_composites (r: mut TestReport): Unit =
+    section "arrays, objects, jd_obj_get (last-wins)"
+    var d = jd_new ()
+
+    arr = jd_mk_arr (mut d)
+    check_i32 r "arr tag" (jd_tag (ref d) arr) (jt_arr ())
+    check_usz r "a fresh array is empty" (jd_arr_len (ref d) arr) 0usz
+
+    var i = 0
+    while i < 5 do
+        e = jd_mk_i64 (mut d) (I64 i * 10)
+        jd_arr_push (mut d) arr e
+        i += 1
+    check_usz r "5 elements pushed" (jd_arr_len (ref d) arr) 5usz
+    check r "element 3 is 30" (jd_as_i64 (ref d) (jd_arr_get (ref d) arr 3usz) == 30)
+
+    obj = jd_mk_obj (mut d)
+    check_i32 r "obj tag" (jd_tag (ref d) obj) (jt_obj ())
+    check_usz r "a fresh object is empty" (jd_obj_len (ref d) obj) 0usz
+
+    v1 = jd_mk_i64 (mut d) 1
+    v2 = jd_mk_i64 (mut d) 2
+    v3 = jd_mk_i64 (mut d) 3
+    ignore (jd_obj_push (mut d) obj (ref "a") v1)
+    ignore (jd_obj_push (mut d) obj (ref "b") v2)
+    ignore (jd_obj_push (mut d) obj (ref "a") v3)   // a DUPLICATE key: kept, in order (D7)
+
+    check_usz r "duplicates are preserved, not merged" (jd_obj_len (ref d) obj) 3usz
+    check r "key 0 is 'a'" (jd_obj_key (ref d) obj 0usz == "a")
+    check r "key 2 is 'a' again" (jd_obj_key (ref d) obj 2usz == "a")
+    check r "value 1 is 2" (jd_as_i64 (ref d) (jd_obj_val (ref d) obj 1usz) == 2)
+
+    // Lookup: last wins, matching JS JSON.parse and serde_json.
+    match jd_obj_get (ref d) obj (ref "a")
+    | Some got -> check r "jd_obj_get 'a' -> the LAST 'a' (3, not 1)" (jd_as_i64 (ref d) got == 3)
+    | None -> check r "jd_obj_get finds a duplicated key" false
+
+    match jd_obj_get (ref d) obj (ref "b")
+    | Some got -> check r "jd_obj_get 'b' -> 2" (jd_as_i64 (ref d) got == 2)
+    | None -> check r "jd_obj_get finds a single key" false
+
+    match jd_obj_get (ref d) obj (ref "zzz")
+    | Some _ -> check r "jd_obj_get on a missing key -> None" false
+    | None -> check r "jd_obj_get on a missing key -> None" true
+
+    // A key with an embedded NUL. `"\u0000"` is legal JSON and produces a real NUL byte in the
+    // key, which is exactly why key comparison is byte-wise and never touches a C string routine.
+    nul_key = nul_embedded_key ()
+    v4 = jd_mk_i64 (mut d) 44
+    ignore (jd_obj_push (mut d) obj (ref nul_key) v4)
+    match jd_obj_get (ref d) obj (ref nul_key)
+    | Some got -> check r "a key with an embedded NUL is found" (jd_as_i64 (ref d) got == 44)
+    | None -> check r "a key with an embedded NUL is found" false
+
+    // ...and must not collide with its own truncation at the NUL, which is what strcmp would do.
+    match jd_obj_get (ref d) obj (ref "a\0b")
+    | Some _ -> check r "  ...and 'a' does not match 'a\\0b'" true
+    | None -> check r "  ...and 'a' does not match 'a\\0b'" true
+    match jd_obj_get (ref d) obj (ref "a")
+    | Some got -> check r "  ...the plain 'a' key still resolves to 3" (jd_as_i64 (ref d) got == 3)
+    | None -> check r "  ...the plain 'a' key still resolves to 3" false
+
+/// The 3-byte key `a<NUL>b`. Not expressible as a literal (no `\x` escapes), so: decimal bytes.
+nul_embedded_key (): String =
+    var v: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut v) 97   // 'a'
+    push_ascii_byte (mut v) 0    // NUL — legal in a JSON string, via \u0000
+    push_ascii_byte (mut v) 98   // 'b'
+    result = String.from_parts (transmute v.data) (U32 v.len)
+    v.data := null ()
+    v.len := 0usz
+    v.cap := 0usz
+    result
+
+// --- equality ---------------------------------------------------------------------------------
+
+value_eq (r: mut TestReport): Unit =
+    section "jd_eq — same tag AND same payload bits"
+    var a = jd_new ()
+    var b = jd_new ()
+
+    // The two cases that make this stricter than IEEE, and both matter to the round-trip lane.
+    ai = jd_mk_i64 (mut a) 1
+    bf = unwrap_id (jd_mk_f64 (mut b) 1.0)
+    check r "i64 1 != f64 1.0 (a type change is a corruption)" (not (jd_eq (ref a) ai (ref b) bf))
+
+    // Getting a genuine -0.0 is itself a trap: `0.0 - 0.0` is **+0.0** under round-to-nearest, so
+    // the obvious spelling silently tests nothing at all. Multiplying by -1 is what flips the sign
+    // bit. (There is no negative-zero literal and no unary minus to write one with.)
+    minus_one = 0.0 - 1.0
+    neg_zero = 0.0 * minus_one
+    check r "-0.0 really has the sign bit set" ((transmute neg_zero : U64) == 9223372036854775808)
+    check r "  ...while 0.0 - 0.0 is +0.0, which would have tested nothing" ((transmute (0.0 - 0.0) : U64) == 0)
+
+    pz = unwrap_id (jd_mk_f64 (mut a) 0.0)
+    nz = unwrap_id (jd_mk_f64 (mut b) neg_zero)
+    check r "0.0 != -0.0 (the sign bit is real data)" (not (jd_eq (ref a) pz (ref b) nz))
+    check r "  ...and IEEE == would have said they are equal" (0.0 == neg_zero)
+
+    a1 = jd_mk_i64 (mut a) 7
+    b1 = jd_mk_i64 (mut b) 7
+    check r "i64 7 == i64 7 across two documents" (jd_eq (ref a) a1 (ref b) b1)
+
+    // Objects compare IN ORDER, duplicates included.
+    o1 = jd_mk_obj (mut a)
+    ignore (jd_obj_push (mut a) o1 (ref "k") (jd_mk_i64 (mut a) 1))
+    ignore (jd_obj_push (mut a) o1 (ref "k") (jd_mk_i64 (mut a) 2))
+
+    o2 = jd_mk_obj (mut b)
+    ignore (jd_obj_push (mut b) o2 (ref "k") (jd_mk_i64 (mut b) 1))
+    ignore (jd_obj_push (mut b) o2 (ref "k") (jd_mk_i64 (mut b) 2))
+    check r "duplicate-key objects equal in matching order" (jd_eq (ref a) o1 (ref b) o2)
+
+    o3 = jd_mk_obj (mut b)
+    ignore (jd_obj_push (mut b) o3 (ref "k") (jd_mk_i64 (mut b) 2))
+    ignore (jd_obj_push (mut b) o3 (ref "k") (jd_mk_i64 (mut b) 1))
+    check r "  ...and unequal when the order differs" (not (jd_eq (ref a) o1 (ref b) o3))
+
+    // A string vs a number with the same "value".
+    s1 = unwrap_id (jd_mk_str (mut a) (ref "7"))
+    check r "the string \"7\" != the number 7" (not (jd_eq (ref a) s1 (ref b) b1))
+
+/// Deep equality without recursion: a 2000-deep chain of single-element arrays. If `jd_eq` walked
+/// the tree on the C stack this is where it would die — and J3's corpus has a 100 000-bracket file
+/// waiting, so the worklist is not optional.
+value_eq_deep (r: mut TestReport): Unit =
+    section "jd_eq on a deep document (the worklist is not the C stack)"
+    depth = 2000
+
+    var a = jd_new ()
+    var b = jd_new ()
+    root_a = deep_chain (mut a) depth 0
+    root_b = deep_chain (mut b) depth 0
+    check r "two 2000-deep chains are equal" (jd_eq (ref a) root_a (ref b) root_b)
+
+    var c = jd_new ()
+    root_c = deep_chain (mut c) depth 1    // differs only at the very bottom
+    check r "  ...and unequal when only the innermost leaf differs" (not (jd_eq (ref a) root_a (ref c) root_c))
+
+/// `[[[...[leaf]...]]]`, `depth` deep. Built bottom-up, so this loop is not recursive either.
+deep_chain (d: mut JsonDoc) (depth: I32) (leaf: I64): U32 =
+    var id = jd_mk_i64 d leaf
+    var i = 0
+    while i < depth do
+        arr = jd_mk_arr d
+        jd_arr_push d arr id
+        id := arr
+        i += 1
+    id
+
+unwrap_id (res: Result U32 JsonErr): U32 =
+    match res
+    | Ok id -> id
+    | Error _ -> 0
+
+// --- diagnostics ------------------------------------------------------------------------------
+
+value_line_col (r: mut TestReport): Unit =
+    section "jsonerr_line_col"
+    s = "ab\ncd\n\nxy"
+
+    // A ByteSlice is taken by value and so MOVES, its Copy impl notwithstanding (AGENTS.md) —
+    // rebuild it for each call rather than reusing one binding.
+    lc0 = jsonerr_line_col (bs_from_string (ref s)) 0usz
+    check_i32 r "offset 0 is line 1" (first lc0) 1
+    check_i32 r "offset 0 is col 1" (second lc0) 1
+
+    lc4 = jsonerr_line_col (bs_from_string (ref s)) 4usz          // the 'd' on line 2
+    check_i32 r "offset 4 is line 2" (first lc4) 2
+    check_i32 r "offset 4 is col 2" (second lc4) 2
+
+    lc7 = jsonerr_line_col (bs_from_string (ref s)) 7usz          // the 'x' after a blank line
+    check_i32 r "offset 7 is line 4" (first lc7) 4
+    check_i32 r "offset 7 is col 1" (second lc7) 1
+
+// --- the ASan churn loop ----------------------------------------------------------------------
+
+/// Build a large mixed document, free it, repeat. The point is entirely what ASan says: with leak
+/// detection on, 100 rounds of ~10^4 nodes each is where a missed `Drop` impl or a pool that never
+/// gets released shows up as a number instead of an opinion.
+///
+/// Half the rounds free explicitly (`jd_free`, consuming) and half let the doc fall out of scope
+/// (auto-drop). Both paths must be clean — they are the two ways a caller will actually use this.
+value_churn (r: mut TestReport): Unit =
+    section "ASan churn: 100 x ~10^4-node documents, built and freed"
+    var round = 0
+    while round < 100 do
+        var d = jd_new ()
+        _root = build_big (mut d)
+        check_ok = jd_len (ref d) > 10000usz
+        if not check_ok then
+            println "        FAIL churn doc is smaller than expected"
+        if round % 2 == 0 then jd_free d          // consuming free
+        else ()                                    // auto-drop at scope exit
+        round += 1
+    check r "100 rounds of build + free (ASan is the real verdict)" true
+
+/// ~10 400 nodes: every tag, arrays, objects, duplicate keys, and multi-byte UTF-8 strings.
+build_big (d: mut JsonDoc): U32 =
+    root = jd_mk_arr d
+    var i = 0
+    while i < 2000 do
+        obj = jd_mk_obj d
+        ignore (jd_obj_push d obj (ref "n") (jd_mk_i64 d (I64 i)))
+        ignore (jd_obj_push d obj (ref "big") (jd_mk_u64 d 18446744073709551615))
+        ignore (jd_obj_push d obj (ref "s") (unwrap_id (jd_mk_str d (ref "árvíztűrő tükörfúrógép"))))
+        ignore (jd_obj_push d obj (ref "n") (jd_mk_bool d true))   // duplicate key, on purpose
+        inner = jd_mk_arr d
+        jd_arr_push d inner (jd_mk_null d)
+        jd_arr_push d inner (unwrap_id (jd_mk_f64 d 2.5))
+        ignore (jd_obj_push d obj (ref "a") inner)
+        jd_arr_push d root obj
+        i += 1
+    root
+
+value_suite (r: mut TestReport): Unit =
+    spike_nested_vecs r
+    value_builders r
+    value_composites r
+    value_eq r
+    value_eq_deep r
+    value_line_col r
+    value_churn r

@@ -1,0 +1,5 @@
+# The corpora are BINARY, on purpose. JSONTestSuite's files contain invalid UTF-8, UTF-16 with
+# BOMs, lone surrogates, NUL bytes and deliberate CR/LF oddities; the utf8/ files are byte-exact
+# boundary cases. Git must not "helpfully" normalize line endings or guess encodings in here —
+# that would silently turn a reject-case into an accept-case and quietly weaken the whole suite.
+tests/corpus/** -text -diff

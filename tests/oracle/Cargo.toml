@@ -1,0 +1,33 @@
+[package]
+name = "json-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "json-oracle"
+path = "src/main.rs"
+
+[dependencies]
+# Do not enable `preserve_order` or `arbitrary_precision`: serde_json's strict default mode *is*
+# this library's behavioral contract (JSON_PLAN §1), and those two features would change the very
+# answers we diff against.
+#
+# `float_roundtrip` is the one exception, and it is not a policy change — it is what makes the
+# oracle *correct*. serde_json's default decimal->binary conversion is deliberately best-effort:
+# it accumulates the mantissa in f64 and scales by a power of ten, which is fast and lands within
+# one ulp. `float_roundtrip` swaps in its `lexical` module, which is correctly rounded. J4 measured
+# the difference: serde's default is one ulp high on `6.626e-34`, `1e-45`, `2.2250738585072011e-308`
+# and `8.988465674311580536566000e307`, one ulp low on `2.4703282292062328e-324`, and it calls
+# `1.7976931348623158e308` out of range when correct rounding lands it exactly on DBL_MAX. Exact
+# rational arithmetic says serde's default is wrong in every one of those cases.
+#
+# We cannot follow it there: D3 chose Rust's `from_str` precisely so this library is correctly
+# rounded, and JSON_PLAN §6.2 names the halfway pair as a required vector with the correctly-rounded
+# answer spelled out. An oracle that is one ulp off cannot check that. The feature adds no
+# dependency (`float_roundtrip = []` is a bare cfg), so `cargo build --offline` still works against
+# the committed `vendor/`.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# Standalone: not part of any cargo workspace above this directory.
+[workspace]

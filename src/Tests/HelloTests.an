@@ -1,0 +1,110 @@
+// The J0 hello-test: no library logic, every *seam* (JSON_PLAN §J0 Task 10).
+//
+// There is nothing to test yet — Value/Parse/Ser/Num and the strict validator are all stubs. What
+// this lane proves is that the plumbing they will be built on actually works end to end, which is
+// the entire point of the phase:
+//
+//   1. the Rust staticlib links into the Ante binary at all, and its symbols are callable;
+//   2. `jsn_read_file` really can carry bytes that can never be an Ante string literal — NULs and
+//      invalid UTF-8 — from a checked-in file into a `ByteSlice`. Every corpus lane from J1 on
+//      rides on this call;
+//   3. the **two-call pattern** on `jsn_f64_to_str` (ask for the length, allocate, ask again) is
+//      right, because J5's serializer is built on it and getting it wrong there would be a subtle
+//      truncation bug rather than an obvious one;
+//   4. the corpus manifest that run.sh writes can be read back;
+//   5. the seeded PRNG's wrapping U64 arithmetic is doing what splitmix64 says it should.
+//
+// If this lane is green, J1 can start on library code and trust the ground under it.
+
+import Std.Vec.Vec, len, drop_vec   // drop_vec BY NAME, or `Drop.drop` on a Vec finds no impl
+import Std.String.eq_string
+import Local.Tests.Runner.TestReport, check, check_i32, check_usz, check_str, section
+import Local.Tests.Corpus.CorpusFile, corpus_load, corpus_free, corpus_ok, corpus_len,
+    corpus_byte, corpus_lines
+import Local.Tests.Rand.rand_new, rand_next_u64
+import Local.Json.Num.F64Parse, num_f64_from_bytes, num_f64_to_string
+import Local.Util.Bytes.bs_from_string
+
+export hello_suite
+
+/// Seam 2: binary data off disk. `tests/corpus/hello.bin` is 12 bytes holding two NULs, a 0xFF
+/// (never a legal UTF-8 lead byte), a bare continuation byte, and the overlong `C0 AF` — i.e. the
+/// exact kinds of bytes the JSONTestSuite corpus is full of, and none of which could survive a
+/// trip through a string literal (Ante has no `\x` escapes).
+hello_read_file (r: mut TestReport): Unit =
+    section "jsn_read_file — binary corpus plumbing"
+    f = corpus_load (ref "tests/corpus/hello.bin")
+    check r "hello.bin loaded" (corpus_ok (ref f))
+    if not (corpus_ok (ref f)) then return ()
+
+    check_usz r "hello.bin is 12 bytes" (corpus_len (ref f)) 12usz
+    check_i32 r "byte 0 is NUL" (corpus_byte (ref f) 0usz) 0
+    check_i32 r "byte 2 is 'J'" (corpus_byte (ref f) 2usz) 74
+    check_i32 r "byte 6 is 255 (invalid UTF-8 lead)" (corpus_byte (ref f) 6usz) 255
+    check_i32 r "byte 7 is 128 (bare continuation)" (corpus_byte (ref f) 7usz) 128
+    check_i32 r "byte 9 is 175 (overlong C0 AF tail)" (corpus_byte (ref f) 9usz) 175
+    check_i32 r "byte 10 is NUL" (corpus_byte (ref f) 10usz) 0
+
+    corpus_free (ref f)
+
+/// A file that is not there must fail cleanly, not crash: the corpus lanes report a missing file
+/// as a test failure, and `corpus_free` must be safe to skip on it.
+hello_missing_file (r: mut TestReport): Unit =
+    f = corpus_load (ref "tests/corpus/does-not-exist.bin")
+    check r "a missing file is a clean failure, not a crash" (not (corpus_ok (ref f)))
+    corpus_free (ref f)
+
+/// Seams 1 and 3: the number shim, in both directions, through the two-call pattern.
+hello_f64_shim (r: mut TestReport): Unit =
+    section "jsn_f64_from_str / jsn_f64_to_str — the number shim"
+
+    lexeme = "1.5"
+    b = bs_from_string (ref lexeme)
+    p = num_f64_from_bytes (ref b)
+    check r "1.5 parsed (ok = 1)" p.ok
+    check r "1.5 parsed to exactly 1.5" (p.value == 1.5)
+
+    // Feed the parsed value straight back out: length first (no buffer), then the buffer.
+    var s = num_f64_to_string p.value
+    check_str r "1.5 formatted back to \"1.5\"" (ref s) (ref "1.5")
+
+    // The type-faithfulness rule (D11): a float must never come back looking like an integer, or
+    // it silently re-parses as one. This is the check that makes J5's round-trip lane possible.
+    var one = num_f64_to_string 1.0
+    check_str r "1.0 formats as \"1.0\", not \"1\"" (ref one) (ref "1.0")
+
+    // No drop glue in this compiler: every String we allocate, we free. The asan lane runs with
+    // leak detection ON precisely so this stays true as the library grows a real serializer.
+    Drop.drop (mut s)
+    Drop.drop (mut one)
+
+    // Garbage must be rejected, not silently read as 0.0 — that is how a lexer bug would hide.
+    junk = "not-a-number"
+    jb = bs_from_string (ref junk)
+    jp = num_f64_from_bytes (ref jb)
+    check r "garbage lexeme reports ok = 0" (not jp.ok)
+
+/// Seam 4: run.sh wrote `tests/corpus.manifest`; the runner can read it back. Every corpus lane
+/// from J1 on walks this file.
+hello_manifest (r: mut TestReport): Unit =
+    section "corpus manifest"
+    var lines = corpus_lines (ref "tests/corpus.manifest")
+    // JSONTestSuite alone is 318 files + LICENSE, plus the utf8 corpus and hello.bin.
+    check r "manifest lists at least 300 files" (lines.len () >= 300usz)
+    Drop.drop (mut lines)   // frees every line String and the Vec's buffer
+
+/// Seam 5: the PRNG's wrapping U64 arithmetic. splitmix64's first output for seed 0 is a
+/// published constant — if Ante's U64 multiply did not wrap, this is where we would find out,
+/// rather than in J1 with a million random strings and no idea why the seeds do not replay.
+hello_rand (r: mut TestReport): Unit =
+    section "seeded PRNG (splitmix64)"
+    var rng = rand_new 0
+    first = rand_next_u64 (mut rng)
+    check r "splitmix64(seed 0) first output matches the reference" (first == 16294208416658607535)
+
+hello_suite (r: mut TestReport): Unit =
+    hello_read_file r
+    hello_missing_file r
+    hello_f64_shim r
+    hello_manifest r
+    hello_rand r

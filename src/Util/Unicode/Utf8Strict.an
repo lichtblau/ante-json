@@ -1,0 +1,202 @@
+// The STRICT UTF-8 validator (JSON_PLAN §4) — ours, new, and the reason this project has a
+// Unicode layer at all.
+//
+// It sits beside the vendored *replacing* decoder (`Local.Util.Unicode.Utf8`) rather than inside
+// `Json/` on purpose: it is a general-purpose validator, tested to destruction on its own terms
+// in J1, independent of any JSON code — and written to be upstreamable on the same terms as its
+// neighbour.
+//
+// The replacing decoder cannot do this job. It maps every ill-formed sequence to U+FFFD, so it
+// cannot tell a genuinely encoded U+FFFD from an error, and JSON must *reject* invalid UTF-8
+// (D5), reporting where. Hence a second, rejecting implementation. The two meet in exactly one
+// place — J1's encoder round-trip test, where they must agree on well-formed input, which is a
+// real cross-check because they were written independently.
+//
+// ## The algorithm: range checks, not a bitmask DFA
+//
+// Every rule below is a pair of integer comparisons, taken straight from Unicode 15.0 Table 3-7
+// ("Well-Formed UTF-8 Byte Sequences"), the same approach Rust's `core::str::from_utf8` takes.
+// It suits Ante — no hex literals, no shift operators, `band` only on I32/U64 — and, more to the
+// point, it is *the normative table*, so it can be read against the standard line by line:
+//
+//   | lead    | 2nd       | 3rd     | 4th     | encodes
+//   | 0-127   | -         | -       | -       | U+0000..U+007F
+//   | 194-223 | 128-191   | -       | -       | U+0080..U+07FF
+//   | 224     | [160-191] | 128-191 | -       | U+0800..U+0FFF
+//   | 225-236 | 128-191   | 128-191 | -       | U+1000..U+CFFF
+//   | 237     | [128-159] | 128-191 | -       | U+D000..U+D7FF
+//   | 238-239 | 128-191   | 128-191 | -       | U+E000..U+FFFF
+//   | 240     | [144-191] | 128-191 | 128-191 | U+10000..U+3FFFF
+//   | 241-243 | 128-191   | 128-191 | 128-191 | U+40000..U+FFFFF
+//   | 244     | [128-143] | 128-191 | 128-191 | U+100000..U+10FFFF
+//   | 128-193, 245-255 — never a legal lead
+//
+// The four bracketed cells are the entire difference between a correct validator and a broken
+// one, and each kills a specific attack: 224's narrowed range kills overlong 3-byte encodings
+// (the classic hole — an overlong `"` or `\` slipping past a check that decodes first and
+// validates after), 237's kills CESU-8 surrogates, 240's kills overlong 4-byte encodings, and
+// 244's kills everything past U+10FFFF. A validator with `>=` where it needs `>` in one of these
+// four places passes every casual test and is still wrong. That is why J1 sweeps both sides of
+// every one of them.
+//
+// Note what is *absent*: this module never decodes a codepoint from input. The JSON grammar
+// outside strings is pure ASCII (any byte >= 128 there is already a grammar error), and inside
+// strings validated bytes are copied verbatim. Decoding happens in exactly one direction —
+// `\uXXXX` -> `utf8s_encode` (JSON_PLAN §4).
+
+import Std.Vec.Vec, push
+import Local.Util.Bytes.ByteSlice, bs_len, bs_get
+
+export
+    utf8s_validate, utf8s_seq_len, utf8s_encode,
+    ScanResult, copy_scanresult, scan_reason, scan_offset, utf8s_scan_json_verbatim,
+    sr_end, sr_quote, sr_backslash, sr_control, sr_invalid
+
+/// The length (1..4) of the well-formed sequence starting at `i`, or 0 if the bytes there are
+/// ill-formed — including a sequence truncated by the end of input, which is an error *at the
+/// lead byte*, not at the end. Caller guarantees `i < bs_len b`.
+///
+/// This is the whole table, and everything else in the module is a loop around it.
+utf8s_seq_len (b: ref ByteSlice) (i: Usz): Usz =
+    n = bs_len b
+    c = bs_get b i
+
+    // 1-byte: 0..127.
+    if c < 128 then return 1usz
+
+    // 128..193 is never a lead: 128..191 are bare continuation bytes, and 192/193 (C0/C1) could
+    // only ever begin an overlong 2-byte encoding of an ASCII character.
+    if c < 194 then return 0usz
+
+    if c < 224 then
+        // 2-byte: 194..223, one continuation.
+        if i + 1usz >= n then return 0usz
+        t1 = bs_get b (i + 1usz)
+        if t1 < 128 or t1 > 191 then return 0usz
+        2usz
+    else if c < 240 then
+        // 3-byte: 224..239, two continuations. The second byte's range narrows for two leads.
+        var lo = 128
+        var hi = 191
+        if c == 224 then lo := 160   // < 160 would re-encode U+07FF or below: overlong
+        if c == 237 then hi := 159   // > 159 would encode U+D800..U+DFFF: a surrogate
+        if i + 2usz >= n then return 0usz
+        t1 = bs_get b (i + 1usz)
+        if t1 < lo or t1 > hi then return 0usz
+        t2 = bs_get b (i + 2usz)
+        if t2 < 128 or t2 > 191 then return 0usz
+        3usz
+    else if c < 245 then
+        // 4-byte: 240..244, three continuations. Again the second byte narrows at both ends.
+        var lo = 128
+        var hi = 191
+        if c == 240 then lo := 144   // < 144 would re-encode U+FFFF or below: overlong
+        if c == 244 then hi := 143   // > 143 would encode past U+10FFFF, which does not exist
+        if i + 3usz >= n then return 0usz
+        t1 = bs_get b (i + 1usz)
+        if t1 < lo or t1 > hi then return 0usz
+        t2 = bs_get b (i + 2usz)
+        if t2 < 128 or t2 > 191 then return 0usz
+        t3 = bs_get b (i + 3usz)
+        if t3 < 128 or t3 > 191 then return 0usz
+        4usz
+    else
+        // 245..255: could only encode beyond U+10FFFF (and 254/255 never occur in UTF-8 at all).
+        0usz
+
+/// The workhorse: -1 if the whole slice is well-formed UTF-8, else the byte offset of the first
+/// ill-formed sequence.
+///
+/// "Offset of the first byte of the bad sequence" is exactly Rust's `Utf8Error::valid_up_to()`,
+/// and that is not a coincidence — J1's differential lane compares this number against Rust std
+/// over the corpora and 10^6 random strings. A validator that rejects the right inputs at the
+/// wrong offset is still wrong: the parser reports that offset to the caller.
+utf8s_validate (b: ByteSlice): I64 =
+    n = bs_len (ref b)
+    var i = 0usz
+    while i < n do
+        len = utf8s_seq_len (ref b) i
+        if len == 0usz then return I64 i
+        i += len
+    0 - 1
+
+// --- the parser's fast path ------------------------------------------------------------------
+//
+// Why this exists: a JSON string body is mostly *plain content* — no escapes, no quotes. Walking
+// it byte-at-a-time and pushing one byte at a time into the output would be both slow and a
+// second walk. `utf8s_scan_json_verbatim` finds the end of the next verbatim run and validates it
+// on the way, so J3 can bulk-copy the whole run and never re-walk it.
+//
+// Reason codes are I32 constants, not an enum: all-nullary enums as generic args ICE the C
+// backend, and top-level bindings must be literal-foldable, so the `()`-taking function is the
+// safe idiom (JSON_PLAN §10).
+
+sr_end (): I32 = 0        // ran out of input (unterminated string, as far as the parser cares)
+sr_quote (): I32 = 1      // `"` (34) — the string ends here
+sr_backslash (): I32 = 2  // `\` (92) — an escape starts here
+sr_control (): I32 = 3    // a raw control byte < 32 — ErrControlChar (raw 127 is LEGAL)
+sr_invalid (): I32 = 4    // ill-formed UTF-8 — ErrUtf8
+
+/// Where a verbatim run stopped, and why. A `Copy` struct of plain ints (JSON_PLAN §10): a sum
+/// type here could not be matched through a `ref` and would MOVE on a by-value match.
+type ScanResult =
+    reason: I32
+    offset: Usz
+
+impl copy_scanresult: Copy ScanResult with (.*) = deref
+
+scan_reason (s: ref ScanResult): I32 = s.reason
+scan_offset (s: ref ScanResult): Usz = s.offset
+
+/// Walk from `start` while the bytes are plain JSON string content: well-formed UTF-8, not `"`,
+/// not `\`, and not a raw control byte. Stops at the first byte that is none of those, returning
+/// why and where.
+///
+/// Byte 127 (DEL) is *not* a control byte for JSON's purposes — RFC 8259 only excludes 0..31 —
+/// and it passes through verbatim. That is a favorite trick question, and the n_ corpus checks it.
+utf8s_scan_json_verbatim (b: ByteSlice) (start: Usz): ScanResult =
+    n = bs_len (ref b)
+    var i = start
+    while i < n do
+        c = bs_get (ref b) i
+        if c == 34 then return ScanResult (sr_quote ()) i
+        else if c == 92 then return ScanResult (sr_backslash ()) i
+        else if c < 32 then return ScanResult (sr_control ()) i
+        else if c < 128 then i += 1usz   // ASCII, including 127 — the common case
+        else
+            len = utf8s_seq_len (ref b) i
+            if len == 0usz then return ScanResult (sr_invalid ()) i
+            i += len
+    ScanResult (sr_end ()) i
+
+// --- the one place we *build* UTF-8 ------------------------------------------------------------
+
+push_byte (out: mut Vec U8) (v: I32): Unit =
+    // No `Cast I32 U8` (casts widen within a sign only — JSON_PLAN §10), so stage through Usz.
+    out.push (U8 (Usz v))
+
+/// Encode one Unicode scalar value as UTF-8, appending 1-4 bytes to `out`.
+///
+/// Caller guarantees 0 <= cp <= 1114111 and cp is not a surrogate (55296..57343) — in this
+/// library the only caller is J3's `\uXXXX` escape handling, which has already rejected lone
+/// surrogates (D6) and cannot produce anything out of range (four hex digits, or a combined
+/// surrogate pair, both bounded by construction).
+///
+/// Pure div/mod by powers of two, because Ante has no shift operators: `cp / 64` is `cp >> 6` and
+/// `cp % 64` is `cp & 0x3F`. The additive constants are the length prefixes (192 = 110xxxxx,
+/// 224 = 1110xxxx, 240 = 11110xxx, 128 = 10xxxxxx).
+utf8s_encode (cp: I32) (out: mut Vec U8): Unit =
+    if cp <= 127 then
+        push_byte out cp
+    else if cp <= 2047 then
+        push_byte out (192 + cp / 64)
+        push_byte out (128 + cp % 64)
+    else if cp <= 65535 then
+        push_byte out (224 + cp / 4096)
+        push_byte out (128 + (cp / 64) % 64)
+        push_byte out (128 + cp % 64)
+    else
+        push_byte out (240 + cp / 262144)
+        push_byte out (128 + (cp / 4096) % 64)
+        push_byte out (128 + (cp / 64) % 64)
+        push_byte out (128 + cp % 64)

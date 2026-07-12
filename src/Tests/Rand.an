@@ -1,0 +1,45 @@
+// A seeded 64-bit PRNG — TEST-ONLY (`Local.Tests.*`), and it stays that way.
+//
+// The property lanes need random docs (J5) and ~10^6 random byte strings (J1's UTF-8
+// differential), reproducibly: every failing run prints its seed, and replaying that seed
+// reproduces the failure exactly. That is the whole requirement, so this is a small
+// self-contained mixer rather than a library dependency — nothing in `src/Json/` or `src/Util/`
+// may ever reach for it (JSON_PLAN §9.2).
+//
+// The algorithm is splitmix64 (Steele/Lea/Flood), chosen because it is 4 operations of state and
+// passes BigCrush — plenty for shaking out parser bugs. Two Ante constraints shape how it is
+// written (JSON_PLAN §10):
+//
+//   * **no shift operators** — but for an *unsigned* value, `x >> k` is exactly `x / 2^k`, so
+//     each shift below is a division by a power of two, written out as a literal;
+//   * **no hex literals** — so splitmix64's three constants are in decimal, with the hex in a
+//     comment.
+//
+// It relies on U64 add/multiply wrapping (C's unsigned semantics), which `hello_rand` pins
+// against the algorithm's published first output for seed 0.
+
+export Rand, copy_rand, rand_new, rand_next_u64, rand_below, rand_byte
+
+type Rand =
+    state: U64
+
+impl copy_rand: Copy Rand with (.*) = deref
+
+rand_new (seed: U64): Rand = Rand seed
+
+/// The next 64 bits. splitmix64: state += golden gamma, then mix.
+rand_next_u64 (r: mut Rand): U64 =
+    r.state := r.state + 11400714819323198485  // 0x9E3779B97F4A7C15 — 2^64 / phi
+    var z = r.state
+    z := (bxor z (z / 1073741824)) * 13787848793156543929  // (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z := (bxor z (z / 134217728)) * 10723151780598845931   // (z ^ (z >> 27)) * 0x94D049BB133111EB
+    bxor z (z / 2147483648)                                // z ^ (z >> 31)
+
+/// A value in 0 .. n-1 (n > 0). Modulo bias is irrelevant at these ranges and for this purpose:
+/// the point is reproducible coverage, not statistical purity.
+rand_below (r: mut Rand) (n: U64): U64 =
+    if n == 0 then 0
+    else (rand_next_u64 r) % n
+
+/// A uniformly random byte — the workhorse of J1's random-byte-string differential lane.
+rand_byte (r: mut Rand): U8 = U8 (rand_below r 256)

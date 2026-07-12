@@ -1,0 +1,607 @@
+// J5 — the serializer. TEST-ONLY (`Local.Tests.*`).
+//
+// Three lanes, and the third is the one that matters.
+//
+// **Unit vectors** pin the shapes a reviewer would want spelled out: i64::MIN (the classic
+// negate-overflow formatting bug), u64::MAX, -0.0, 2^53+1, the escapable set, the raw 127 and the
+// forward slash that must *not* be escaped, empty containers, and the exact bytes of pretty mode.
+//
+// **The round-trip property** is the real contract (JSON_PLAN §7.2): for a random document,
+// `parse (ser d)` is `jd_eq`-equal to `d` — same tags, same payload *bits* — and `ser` is
+// deterministic, so `ser (parse (ser d))` is byte-identical to `ser d`. A serializer can be wrong
+// in a hundred ways no hand-written vector file ever asks about; 10^4 generated documents ask, and
+// they ask with astral scalars, embedded NULs, duplicate keys and subnormal floats in them. The
+// generator is seeded (`src/Tests/Rand.an`), the seed is printed, and `ante-json roundtrip <seed>
+// <n>` replays any failure exactly.
+//
+// **The oracle lane** (run.sh, via `ser-corpus`) closes the loop the property lane cannot: it
+// proves our output means the same thing to *somebody else's* parser. Every y_ file is parsed,
+// re-serialized three ways, and serde_json is asked whether the result still means what the
+// original meant. That is what catches a serializer which is self-consistent and wrong — one whose
+// output our own parser reads back perfectly because both share the same misunderstanding.
+//
+// Why `jd_eq` rather than comparing bytes against the input: our output is not the input's bytes,
+// and must not be — `1.0e2` comes back as `100.0`, and whitespace is ours to choose. Equality of
+// *values* is the property; equality of bytes is asked only of ser∘parse∘ser.
+
+import Std.Vec.Vec, empty, push, len, drop_vec
+import Std.String.eq_string
+import Local.Tests.Runner.TestReport, check, check_i32, check_str, check_cases, section
+import Local.Tests.Rand.Rand, copy_rand, rand_new, rand_next_u64, rand_below
+import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
+    line_ref, line_string, corpus_write, is_y_file
+import Local.Tests.Text.push_string, push_ascii_byte, u64_string
+import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_new, jd_free, jd_eq, err_kind,
+    ek_depth, ek_not_serializable,
+    jd_mk_null, jd_mk_bool, jd_mk_i64, jd_mk_u64, jd_mk_f64, jd_mk_str_bytes,
+    jd_mk_arr, jd_mk_obj, jd_arr_push, jd_obj_push_id, jd_intern_bytes, f64_is_finite
+import Local.Json.Parse.parse_opts_default, jd_parse
+import Local.Json.Ser.jd_ser, jd_ser_pretty, jd_ser_ascii
+import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_from_string, bs_len, bs_get
+import Local.Util.Unicode.Utf8Strict.utf8s_encode
+
+export ser_suite, ser_roundtrip_sweep, ser_corpus
+
+// --- building blocks -------------------------------------------------------------------------------
+//
+// Every `match` in this file sits in *tail* position, and that is not a style choice: a match used
+// as a statement swallows the statements after it into its last arm (AGENTS.md). Hence the little
+// helpers — each one exists so the match is the last thing in its function.
+
+/// The three modes, without a match at the call sites.
+ser_mode (d: ref JsonDoc) (id: U32) (mode: I32): Result String JsonErr =
+    if mode == 0 then jd_ser d id
+    else if mode == 1 then jd_ser_pretty d id 2
+    else jd_ser_ascii d id
+
+str_from_bytes (d: mut JsonDoc) (v: ref Vec U8): U32 =
+    match jd_mk_str_bytes d v.data (v.len ())
+    | Ok id -> id
+    | Error _ -> jd_mk_null d          // unreachable: every body here is valid UTF-8
+
+str_node (d: mut JsonDoc) (s: ref String): U32 =
+    b = bs_from_string s
+    match jd_mk_str_bytes d b.data (bs_len (ref b))
+    | Ok id -> id
+    | Error _ -> jd_mk_null d
+
+f64_node (d: mut JsonDoc) (v: F64): U32 =
+    match jd_mk_f64 d v
+    | Ok id -> id
+    | Error _ -> jd_mk_null d          // unreachable: every value here is finite
+
+push_key (d: mut JsonDoc) (obj: U32) (key: ref String) (val: U32): Unit =
+    b = bs_from_string key
+    match jd_intern_bytes d b.data (bs_len (ref b))
+    | Error _ -> ()
+    | Ok key_id -> jd_obj_push_id d obj key_id val
+
+push_key_bytes (d: mut JsonDoc) (obj: U32) (key: ref Vec U8) (val: U32): Unit =
+    match jd_intern_bytes d key.data (key.len ())
+    | Error _ -> ()
+    | Ok key_id -> jd_obj_push_id d obj key_id val
+
+// --- unit vectors ------------------------------------------------------------------------------------
+
+check_ser (r: mut TestReport) (name: String) (d: ref JsonDoc) (id: U32) (want: ref String): Unit =
+    check_ser_mode r name d id 0 want
+
+check_ser_mode (r: mut TestReport) (name: String) (d: ref JsonDoc) (id: U32) (mode: I32)
+    (want: ref String): Unit =
+    match ser_mode d id mode
+    | Error e ->
+        check r name false
+        k = err_kind (ref e)
+        println "        the serializer refused it (kind ${k})"
+    | Ok text ->
+        var got = text
+        check_str r name (ref got) want
+        Drop.drop (mut got)
+
+check_ser_fails (r: mut TestReport) (name: String) (d: ref JsonDoc) (id: U32) (want_kind: I32): Unit =
+    match jd_ser d id
+    | Ok text ->
+        var got = text
+        check r name false
+        Drop.drop (mut got)
+    | Error e -> check_i32 r name (err_kind (ref e)) want_kind
+
+ser_numbers (r: mut TestReport): Unit =
+    section "serializing numbers — the type-faithfulness rule (D11)"
+    var d = jd_new ()
+
+    // i64::MIN. Formatting it by negating the magnitude overflows — 2^63 does not fit a *positive*
+    // i64 — which is the same asymmetry J4's parser sidesteps by accumulating negatively. Both
+    // sides of the round trip get it explicitly.
+    lo = (0 - 9223372036854775807) - 1
+    id_lo = jd_mk_i64 (mut d) lo
+    check_ser r "i64::MIN -> -9223372036854775808" (ref d) id_lo (ref "-9223372036854775808")
+
+    id_hi = jd_mk_i64 (mut d) 9223372036854775807
+    check_ser r "i64::MAX" (ref d) id_hi (ref "9223372036854775807")
+
+    id_zero = jd_mk_i64 (mut d) 0
+    check_ser r "0" (ref d) id_zero (ref "0")
+
+    id_neg = jd_mk_i64 (mut d) (0 - 1)
+    check_ser r "-1" (ref d) id_neg (ref "-1")
+
+    // 2^53+1: the value an f64 cannot hold, and the whole reason the DOM keeps integers apart.
+    id_253 = jd_mk_i64 (mut d) 9007199254740993
+    check_ser r "2^53+1 survives as an integer" (ref d) id_253 (ref "9007199254740993")
+
+    // `jd_mk_u64` normalizes anything <= i64::MAX down to the i64 tag, so these really are the u64
+    // path (D2's canonical-tag invariant).
+    id_umax = jd_mk_u64 (mut d) 18446744073709551615
+    check_ser r "u64::MAX" (ref d) id_umax (ref "18446744073709551615")
+
+    id_ubig = jd_mk_u64 (mut d) 9223372036854775808
+    check_ser r "u64, one past i64::MAX" (ref d) id_ubig (ref "9223372036854775808")
+
+    // A float always carries a `.` or an `e`. `1.0` printed as `1` would re-parse as an i64 — the
+    // silent type corruption D11 exists to prevent, and the one thing a round-trip lane that only
+    // compared *numeric* values would never notice.
+    id_one = f64_node (mut d) 1.0
+    check_ser r "f64 1.0 -> \"1.0\", never \"1\"" (ref d) id_one (ref "1.0")
+
+    // -0.0 is not 0.0: the sign bit is data, and it has to survive (D2). (`0.0 - 0.0` is +0.0 —
+    // the obvious way to write this tests nothing.)
+    id_negzero = f64_node (mut d) (0.0 * (0.0 - 1.0))
+    check_ser r "f64 -0.0 -> \"-0.0\"" (ref d) id_negzero (ref "-0.0")
+
+    id_half = f64_node (mut d) 1.5
+    check_ser r "f64 1.5" (ref d) id_half (ref "1.5")
+
+    jd_free d
+
+/// NaN and ±inf never reach the serializer: `jd_mk_f64` is the only door into the DOM and it shuts
+/// them out (D11). The serializer checks anyway — defense in depth for a corrupted document — and
+/// that check is unreachable *by construction*, which is precisely why this test asserts the door
+/// is shut rather than trying to test the check behind it.
+ser_no_infinities (r: mut TestReport): Unit =
+    section "NaN and inf cannot enter the DOM, so they cannot leave the serializer"
+    var d = jd_new ()
+    check_mk_f64_refused r (mut d) (1.0 / 0.0) "jd_mk_f64 refuses +inf"
+    check_mk_f64_refused r (mut d) (0.0 - 1.0 / 0.0) "jd_mk_f64 refuses -inf"
+    check_mk_f64_refused r (mut d) (0.0 / 0.0) "jd_mk_f64 refuses NaN"
+    jd_free d
+
+check_mk_f64_refused (r: mut TestReport) (d: mut JsonDoc) (v: F64) (name: String): Unit =
+    match jd_mk_f64 d v
+    | Ok _ -> check r name false
+    | Error e -> check_i32 r name (err_kind (ref e)) (ek_not_serializable ())
+
+ser_strings (r: mut TestReport): Unit =
+    section "serializing literals and strings — the mandatory escape set, and nothing more"
+    var d = jd_new ()
+
+    id_null = jd_mk_null (mut d)
+    check_ser r "null" (ref d) id_null (ref "null")
+    id_true = jd_mk_bool (mut d) true
+    check_ser r "true" (ref d) id_true (ref "true")
+    id_false = jd_mk_bool (mut d) false
+    check_ser r "false" (ref d) id_false (ref "false")
+
+    id_plain = str_node (mut d) (ref "hello")
+    check_ser r "a plain string" (ref d) id_plain (ref "\"hello\"")
+
+    id_esc = str_node (mut d) (ref "a\"b\\c")
+    check_ser r "a quote and a backslash" (ref d) id_esc (ref "\"a\\\"b\\\\c\"")
+
+    // Forward slash is NOT escaped — that is a habit from HTML embedding, not a JSON rule.
+    id_slash = str_node (mut d) (ref "a/b")
+    check_ser r "`/` is not escaped" (ref d) id_slash (ref "\"a/b\"")
+
+    // The five named escapes: 8, 9, 10, 12, 13. Not writable as a literal (no `\x`, and `\b`/`\f`
+    // are not Ante escapes), so the body is built from raw bytes — which is the honest way to test
+    // an escaper anyway.
+    var named: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut named) 8
+    push_ascii_byte (mut named) 9
+    push_ascii_byte (mut named) 10
+    push_ascii_byte (mut named) 12
+    push_ascii_byte (mut named) 13
+    id_named = str_from_bytes (mut d) (ref named)
+    check_ser r "8 9 10 12 13 -> \\b \\t \\n \\f \\r" (ref d) id_named (ref "\"\\b\\t\\n\\f\\r\"")
+    Drop.drop (mut named)
+
+    // The unnamed controls become \u00xx in *lowercase* hex; raw 127 (DEL) is legal and passes
+    // through untouched — the trick question, and the corpus asks it.
+    var raw: Vec U8 = Vec.empty ()
+    push_ascii_byte (mut raw) 0
+    push_ascii_byte (mut raw) 1
+    push_ascii_byte (mut raw) 31
+    push_ascii_byte (mut raw) 127
+    id_raw = str_from_bytes (mut d) (ref raw)
+    check_ser r "unnamed controls -> \\u00xx lowercase; raw 127 passes through" (ref d) id_raw
+        (ref "\"\\u0000\\u0001\\u001f\"")
+    Drop.drop (mut raw)
+
+    // Multi-byte UTF-8 is copied verbatim: é (2 bytes), € (3), 😀 (4, astral).
+    id_utf8 = str_node (mut d) (ref "é€😀")
+    check_ser r "UTF-8 passes through verbatim" (ref d) id_utf8 (ref "\"é€😀\"")
+
+    // ...unless ascii_only is on, and then the astral scalar becomes a surrogate *pair* — the one
+    // place this library ever produces surrogates.
+    check_ser_mode r "ascii_only: astral -> a surrogate pair" (ref d) id_utf8 2
+        (ref "\"\\u00e9\\u20ac\\ud83d\\ude00\"")
+
+    jd_free d
+
+ser_structure (r: mut TestReport): Unit =
+    section "compact vs pretty — compact means no whitespace at all"
+    var d = jd_new ()
+
+    id_arr = jd_mk_arr (mut d)
+    check_ser r "[]" (ref d) id_arr (ref "[]")
+    id_obj = jd_mk_obj (mut d)
+    check_ser r "{}" (ref d) id_obj (ref "{}")
+
+    // {"a":[1,2],"b":{}}
+    inner = jd_mk_arr (mut d)
+    one = jd_mk_i64 (mut d) 1
+    jd_arr_push (mut d) inner one
+    two = jd_mk_i64 (mut d) 2
+    jd_arr_push (mut d) inner two
+    obj = jd_mk_obj (mut d)
+    push_key (mut d) obj (ref "a") inner
+    empty_inner = jd_mk_obj (mut d)
+    push_key (mut d) obj (ref "b") empty_inner
+
+    check_ser r "compact: not one byte of whitespace" (ref d) obj (ref "{\"a\":[1,2],\"b\":{}}")
+
+    // Pretty: newline + indent after each `[`/`{` and each `,`, a space after `:`, the closing
+    // bracket back at the parent's indent — and an empty container stays inline.
+    check_ser_mode r "pretty: 2-space indent, `: ` after keys, `{}` stays inline" (ref d) obj 1
+        (ref "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}")
+
+    // Duplicate keys survive serialization in insertion order (D7): the DOM keeps what the input
+    // said, and so does the output.
+    dup = jd_mk_obj (mut d)
+    v1 = jd_mk_i64 (mut d) 1
+    push_key (mut d) dup (ref "a") v1
+    v2 = jd_mk_i64 (mut d) 2
+    push_key (mut d) dup (ref "a") v2
+    check_ser r "duplicate keys are emitted as stored (D7)" (ref d) dup (ref "{\"a\":1,\"a\":2}")
+
+    jd_free d
+
+/// Depth is symmetric with the parser's, and for the same reason: a *hand-built* document can nest
+/// arbitrarily deep, so the serializer must refuse rather than ride the C stack down. 200 nested
+/// arrays against the default limit of 128.
+ser_depth (r: mut TestReport): Unit =
+    section "the serializer is depth-limited too (a hand-built doc can nest arbitrarily)"
+    var d = jd_new ()
+
+    outer = jd_mk_arr (mut d)
+    var cur = outer
+    var i = 0
+    while i < 199 do
+        inner = jd_mk_arr (mut d)
+        jd_arr_push (mut d) cur inner
+        cur := inner
+        i += 1
+
+    check_ser_fails r "200 nested arrays -> ek_depth, not a stack overflow" (ref d) outer (ek_depth ())
+    jd_free d
+
+// --- the round-trip property --------------------------------------------------------------------------
+
+/// One generated document, three assertions: the value survives (`jd_eq`: same tags, same payload
+/// bits), the serializer is deterministic (ser∘parse∘ser is byte-identical), and — in ascii mode —
+/// the output really is pure ASCII, which re-parsing alone would never tell you.
+roundtrip_once (rng: mut Rand) (mode: I32): Bool =
+    var d = jd_new ()
+    root = gen_value (mut d) rng 0
+    ok = roundtrip_doc (ref d) root mode
+    jd_free d
+    ok
+
+roundtrip_doc (d: ref JsonDoc) (root: U32) (mode: I32): Bool =
+    match ser_mode d root mode
+    | Error e ->
+        k = err_kind (ref e)
+        println "        FAIL the serializer refused a generated doc (kind ${k})"
+        false
+    | Ok text ->
+        var first = text
+        ok = reparse_check d root (ref first) mode
+        Drop.drop (mut first)
+        ok
+
+reparse_check (d: ref JsonDoc) (root: U32) (first: ref String) (mode: I32): Bool =
+    if mode == 2 and not (is_ascii first) then
+        print "        FAIL ascii_only emitted a byte >= 128: "
+        println first
+        false
+    else
+        match jd_parse (bs_from_string first) (parse_opts_default ())
+        | Error e ->
+            k = err_kind (ref e)
+            print "        FAIL our own output does not parse (kind ${k}): "
+            println first
+            false
+        | Ok (d2, root2) ->
+            // A binding destructured in a match arm is not an owned local — free it by hand or the
+            // property lane leaks 10^4 documents (AGENTS.md).
+            eq = jd_eq d root d2 root2
+            same = ser_bytes_eq (ref d2) root2 mode first
+            jd_free d2
+            if not eq then
+                print "        FAIL parse(ser d) is not jd_eq to d: "
+                println first
+            else if not same then
+                print "        FAIL ser is not deterministic — ser(parse(ser d)) differs: "
+                println first
+            eq and same
+
+/// Does re-serializing the re-parsed document give byte-identical output? That is determinism, and
+/// it is the property that says the serializer has no hidden state and no dependence on how a
+/// value happened to be *built* rather than what it is.
+ser_bytes_eq (d2: ref JsonDoc) (root2: U32) (mode: I32) (first: ref String): Bool =
+    match ser_mode d2 root2 mode
+    | Error _ -> false
+    | Ok text ->
+        var second = text
+        eq = str_bytes_eq first (ref second)
+        Drop.drop (mut second)
+        eq
+
+is_ascii (s: ref String): Bool =
+    b = bs_from_string s
+    n = bs_len (ref b)
+    var i = 0usz
+    while i < n do
+        if bs_get (ref b) i >= 128 then return false
+        i += 1usz
+    true
+
+str_bytes_eq (a: ref String) (b: ref String): Bool =
+    ba = bs_from_string a
+    bb = bs_from_string b
+    n = bs_len (ref ba)
+    if n != bs_len (ref bb) then return false
+    var i = 0usz
+    while i < n do
+        if bs_get (ref ba) i != bs_get (ref bb) i then return false
+        i += 1usz
+    true
+
+// --- the generator ------------------------------------------------------------------------------------
+
+/// A random value: at most 8 deep, at most 8 wide, all eight tags.
+///
+/// Containers stop entirely at depth 8, so the walk terminates without a separate size budget.
+/// Every leaf is drawn from the *interesting* end of its range — the J4 vector extremes, the
+/// escapable bytes, astral scalars — because a generator that mostly emits `3` and `"abc"` tests
+/// the parts of a serializer that were never in doubt.
+gen_value (d: mut JsonDoc) (rng: mut Rand) (depth: I32): U32 =
+    pick = rand_below rng (if depth >= 8 then 6 else 8)
+    if pick == 0 then jd_mk_null d
+    else if pick == 1 then jd_mk_bool d (rand_below rng 2 == 1)
+    else if pick == 2 then gen_int d rng
+    else if pick == 3 then gen_f64 d rng
+    else if pick == 4 then gen_string d rng
+    else if pick == 5 then gen_string d rng
+    else if pick == 6 then gen_arr d rng depth
+    else gen_obj d rng depth
+
+gen_arr (d: mut JsonDoc) (rng: mut Rand) (depth: I32): U32 =
+    n = rand_below rng 9
+    arr = jd_mk_arr d
+    var i: U64 = 0
+    while i < n do
+        elem = gen_value d rng (depth + 1)
+        jd_arr_push d arr elem
+        i += 1
+    arr
+
+gen_obj (d: mut JsonDoc) (rng: mut Rand) (depth: I32): U32 =
+    n = rand_below rng 9
+    obj = jd_mk_obj d
+    var i: U64 = 0
+    while i < n do
+        // Keys come from the same generator as string values — NULs, astral scalars, escapes and
+        // all — and duplicates are not avoided. They are legal (D7), the DOM keeps them, and the
+        // serializer has to emit them as stored.
+        var key: Vec U8 = Vec.empty ()
+        gen_string_bytes (mut key) rng
+        val = gen_value d rng (depth + 1)
+        push_key_bytes d obj (ref key) val
+        Drop.drop (mut key)
+        i += 1
+    obj
+
+/// Integers, weighted toward the boundaries the tower is built around.
+gen_int (d: mut JsonDoc) (rng: mut Rand): U32 =
+    pick = rand_below rng 8
+    if pick == 0 then jd_mk_i64 d ((0 - 9223372036854775807) - 1)      // i64::MIN
+    else if pick == 1 then jd_mk_i64 d 9223372036854775807             // i64::MAX
+    else if pick == 2 then jd_mk_u64 d 18446744073709551615            // u64::MAX
+    else if pick == 3 then jd_mk_u64 d 9223372036854775808             // i64::MAX + 1
+    else if pick == 4 then jd_mk_i64 d 9007199254740993                // 2^53 + 1
+    else if pick == 5 then jd_mk_u64 d (rand_next_u64 rng)             // anywhere in u64
+    else jd_mk_i64 d (transmute (rand_next_u64 rng))                   // anywhere in i64
+
+/// A finite f64. Random *bits*, reinterpreted — which is how you reach subnormals, huge exponents
+/// and the values nobody would think to write down — plus the extremes from J4's vector file.
+gen_f64 (d: mut JsonDoc) (rng: mut Rand): U32 =
+    pick = rand_below rng 8
+    if pick == 0 then f64_node d (0.0 * (0.0 - 1.0))                   // -0.0
+    else if pick == 1 then f64_node d 0.0
+    else if pick == 2 then f64_node d 1.0
+    else if pick == 3 then f64_node d 0.1
+    else if pick == 4 then f64_node d (transmute 1)                    // 5e-324, the min subnormal
+    else f64_node d (random_finite rng)
+
+/// Random bits as an f64, re-rolled until finite: NaN and ±inf are not JSON and cannot enter the
+/// DOM at all (D11), so a generator that produced them would only be testing `jd_mk_f64`'s door.
+random_finite (rng: mut Rand): F64 =
+    var v: F64 = transmute (rand_next_u64 rng)
+    var guard = 0
+    while not (f64_is_finite v) and guard < 64 do
+        v := transmute (rand_next_u64 rng)
+        guard += 1
+    if f64_is_finite v then v else 0.0
+
+gen_string (d: mut JsonDoc) (rng: mut Rand): U32 =
+    var bytes: Vec U8 = Vec.empty ()
+    gen_string_bytes (mut bytes) rng
+    id = str_from_bytes d (ref bytes)
+    Drop.drop (mut bytes)
+    id
+
+/// 0..15 scalars, drawn from every class the escaper and the UTF-8 encoder have a case for.
+gen_string_bytes (out: mut Vec U8) (rng: mut Rand): Unit =
+    n = rand_below rng 16
+    var i: U64 = 0
+    while i < n do
+        utf8s_encode (gen_scalar rng) out
+        i += 1
+
+gen_scalar (rng: mut Rand): I32 =
+    pick = rand_below rng 10
+    if pick == 0 then 34                                              // '"'  — escaped
+    else if pick == 1 then 92                                         // '\'  — escaped
+    else if pick == 2 then rand_i32 rng 32                            // controls, including NUL
+    else if pick == 3 then 127                                        // DEL — legal, never escaped
+    else if pick == 4 then 47                                         // '/'  — never escaped
+    else if pick == 5 then 32 + rand_i32 rng 95                       // printable ASCII
+    else if pick == 6 then 128 + rand_i32 rng 1920                    // 2-byte
+    else if pick == 7 then 2048 + rand_i32 rng 53248                  // 3-byte, below the surrogates
+    else if pick == 8 then 57344 + rand_i32 rng 8192                  // 3-byte, above them
+    else 65536 + rand_i32 rng 1048576                                 // 4-byte, astral
+
+/// `rand_below` gives a U64, and there is no `Cast U64 I32` (casts widen within a sign only —
+/// JSON_PLAN §10). Transmute at equal width, then narrow within the signed side.
+rand_i32 (rng: mut Rand) (n: U64): I32 =
+    v: I64 = transmute (rand_below rng n)
+    I32 v
+
+// --- the lanes ------------------------------------------------------------------------------------------
+
+/// `count` documents through compact mode, then a tenth of that through pretty and through
+/// ascii_only. The first failure stops the lane and prints the document — a broken serializer would
+/// otherwise print ten thousand of them, and one is all anybody can work with.
+ser_roundtrip_sweep (r: mut TestReport) (seed: U64) (count: U64): Unit =
+    var c = u64_string count
+    var s = u64_string seed
+    print "-- round-trip property: "
+    print c
+    print " random docs, seed "
+    print s
+    println "  (replay: ante-json roundtrip <seed> <n>)"
+    Drop.drop (mut c)
+    Drop.drop (mut s)
+
+    var rng = rand_new seed
+    sweep r (mut rng) count 0 "parse(ser d) == d bit for bit, and ser is deterministic"
+    sweep r (mut rng) (count / 10) 1 "... through pretty mode, which changes nothing but whitespace"
+    sweep r (mut rng) (count / 10) 2 "... through ascii_only: pure ASCII out, same value back"
+
+sweep (r: mut TestReport) (rng: mut Rand) (count: U64) (mode: I32) (name: String): Unit =
+    var bad = 0
+    var total = 0
+    var i: U64 = 0
+    while i < count do
+        total += 1
+        if not (roundtrip_once rng mode) then
+            bad += 1
+            i := count                                    // stop at the first failure
+        i += 1
+    check_cases r name bad total
+
+/// Re-serialize every y_ file into `outdir`, three ways. run.sh then asks the oracle whether each
+/// output still *means* what the original meant (`json-oracle compare`), which is a question our
+/// own parser is not entitled to answer.
+ser_corpus (manifest_path: ref String) (outdir: ref String): Bool =
+    var lines = corpus_lines manifest_path
+    if lines.len () == 0usz then
+        println "ser-corpus: manifest is empty or missing"
+        Drop.drop (mut lines)
+        return false
+
+    var ok = true
+    var i = 0usz
+    while ok and i < lines.len () do
+        path = line_ref (ref lines) i
+        if is_y_file path then
+            f = corpus_load path
+            if not (corpus_ok (ref f)) then
+                print "ser-corpus: cannot read "
+                println path
+                ok := false
+            else
+                ok := reser_one (corpus_bytes (ref f)) path outdir
+            corpus_free (ref f)
+        i += 1usz
+
+    Drop.drop (mut lines)
+    ok
+
+reser_one (b: ByteSlice) (path: ref String) (outdir: ref String): Bool =
+    match jd_parse b (parse_opts_default ())
+    | Error _ ->
+        print "ser-corpus: a y_ file did not parse: "
+        println path
+        false
+    | Ok (d, root) ->
+        ok = write_ser (ref d) root outdir path (ref "") 0
+            and write_ser (ref d) root outdir path (ref ".pretty") 1
+            and write_ser (ref d) root outdir path (ref ".ascii") 2
+        jd_free d
+        ok
+
+write_ser (d: ref JsonDoc) (root: U32) (outdir: ref String) (path: ref String)
+    (suffix: ref String) (mode: I32): Bool =
+    match ser_mode d root mode
+    | Error e ->
+        k = err_kind (ref e)
+        print "ser-corpus: the serializer refused (kind ${k}) "
+        println path
+        false
+    | Ok text ->
+        var body = text
+        var out_path = join_path outdir path suffix
+        var bytes: Vec U8 = Vec.empty ()
+        push_string (mut bytes) (ref body)
+        ok = corpus_write (ref out_path) (ref bytes)
+        if not ok then
+            print "ser-corpus: cannot write "
+            println out_path
+        Drop.drop (mut bytes)
+        Drop.drop (mut out_path)
+        Drop.drop (mut body)
+        ok
+
+/// `<outdir>/<basename of path><suffix>`.
+join_path (outdir: ref String) (path: ref String) (suffix: ref String): String =
+    pb = bs_from_string path
+    n = bs_len (ref pb)
+    var start = 0usz
+    var i = 0usz
+    while i < n do
+        if bs_get (ref pb) i == 47 then start := i + 1usz              // '/'
+        i += 1usz
+
+    var v: Vec U8 = Vec.empty ()
+    push_string (mut v) outdir
+    push_ascii_byte (mut v) 47
+    var j = start
+    while j < n do
+        push_ascii_byte (mut v) (bs_get (ref pb) j)
+        j += 1usz
+    push_string (mut v) suffix
+
+    bytes = byteslice v.data (v.len ())
+    s = line_string (ref bytes) 0usz (v.len ())
+    Drop.drop (mut v)
+    s
+
+ser_suite (r: mut TestReport) (seed: U64) (count: U64): Unit =
+    ser_numbers r
+    ser_no_infinities r
+    ser_strings r
+    ser_structure r
+    ser_depth r
+    ser_roundtrip_sweep r seed count

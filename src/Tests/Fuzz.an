@@ -1,0 +1,668 @@
+// The fuzz lane's mutator (J7) — TEST-ONLY (`Local.Tests.*`), and the last thing in this repo that
+// used to be Python (`tests/fuzz.py`, deleted; git history keeps it).
+//
+//     ./run.sh fuzz 10000            # the usual way in
+//     ./run.sh                       # a 1000-case smoke, as part of the gate
+//     ./ante-json fuzz <seed> <n> tests/corpus.manifest tests/tmp
+//
+// ## The shape, and why it is the same as every other lane
+//
+// The Python driver interleaved generation and comparison in one loop, spawning two processes per
+// case. It did not have to: **the mutation stream is a pure function of (seed, case index)** — no
+// verdict ever feeds back into the next mutation. So this lane is built like J1's random UTF-8
+// sweep and J4's corpus differential, which is the shape everything else here already has:
+//
+//   1. we generate N mutated cases from the seeded PRNG, parse each one **in-process**, and write
+//      two files: the cases (length-prefixed, one batch) and our verdict per case;
+//   2. `run.sh` hands the batch to `json-oracle parsebatch` — one process, not N — and diffs the
+//      two verdict files. A disagreement names the case index, and `fuzz-case` extracts those bytes
+//      back out of the batch into `tests/fuzz-failures/`.
+//
+// Three things fail the lane, and all three are bugs, never "expected":
+//
+//   * **a verdict disagreement** — one of the two is wrong about whether the bytes are JSON. This
+//     is now run.sh's diff, exactly like the corpus differential;
+//   * **a crash** — a segfault, an abort, an ASan finding or a leak. In-process parsing means the
+//     fuzz process *is* the parser: it exits 0 or it died. (`fuzz` exits **2**, and only 2, when
+//     the lane itself cannot run — a missing manifest, an unwritable file. So a nonzero exit that
+//     is not 2 can only be the parser dying, never a verdict and never a bad invocation.);
+//   * **a hang** — the depth limit is supposed to make one impossible. run.sh puts the lane under
+//     `timeout`, and this is where that claim gets tested rather than asserted.
+//
+// Before each parse the case is written to `<outdir>/fuzz-current.json`. That file is the crash
+// witness: when the lane dies or hangs, the bytes that were under the parser are already on disk,
+// and `./ante-json parse-one` replays them on their own. It costs one write per case and it is the
+// entire reason a crash here is as diagnosable as it was under the per-case-subprocess driver.
+//
+// What that trade did cost, honestly: under ASan a *leak* is reported at process exit, so it is
+// attributed to the run rather than to one case (a crash still names its case — the witness file).
+// The corpus lane already had exactly this property (it parses 466 files in one process), the fuzz
+// smoke is 1000 cases, and halving `n` bisects it. In exchange the lane no longer spawns 2N
+// processes, which is most of why `fuzz 10000` now runs in about a second.
+//
+// ## The mutations
+//
+// Ported from `tests/fuzz.py` case for case — the weights, the injections and the traps are not
+// arbitrary noise, they encode findings (see J6's verdict). The PRNG is a different stream
+// (splitmix64, not Python's Mersenne Twister), so pre-port seeds do not regenerate the same cases;
+// the preserved *case file* was always the artifact, and it replays regardless (J7 Task 3).
+
+import Std.Vec.Vec, empty, push, len, drop_vec
+import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_byte, bs_prefix, copy_byteslice
+import Local.Tests.Rand.Rand, rand_new, rand_below
+import Local.Tests.Corpus.corpus_load, corpus_free, corpus_bytes, corpus_ok, corpus_len,
+    corpus_lines, corpus_write, line_ref, line_string, is_y_file
+import Local.Tests.Text.push_decimal, push_string, push_ascii_byte, push_u32_le, u64_string
+import Local.Tests.ParseTests.parse_file_verdict
+import Local.Json.Parse.parse_opts_default
+
+export fuzz_sweep, fuzz_extract
+
+// --- byte-buffer primitives --------------------------------------------------------------------
+//
+// The mutator edits a `Vec U8` in place. `Vec.insert`/`Vec.remove_index` exist but carry the `Fail`
+// effect (and drop glue for the element type), which buys nothing for bytes — so the four edits the
+// mutator needs are spelled out here against `array_insert` and the length field, the same way
+// Std.Vec spells them internally.
+
+buf_slice (v: ref Vec U8): ByteSlice = byteslice v.data v.len
+
+buf_set (v: mut Vec U8) (at: Usz) (b: U8): Unit = array_insert v.data at b
+
+buf_truncate (v: mut Vec U8) (n: Usz): Unit =
+    if n < v.len then v.len := n
+
+buf_delete (v: mut Vec U8) (at: Usz): Unit =
+    n = v.len
+    if at < n then
+        var i = at
+        while i + 1usz < n do
+            array_insert v.data i (deref_ptr (offset v.data (i + 1usz)))
+            i += 1usz
+        v.len := n - 1usz
+
+buf_insert (v: mut Vec U8) (at: Usz) (b: U8): Unit =
+    v.push b                                        // grow by one; the shift overwrites this slot
+    var i = v.len - 1usz
+    while i > at do
+        array_insert v.data i (deref_ptr (offset v.data (i - 1usz)))
+        i -= 1usz
+    array_insert v.data at b
+
+/// Insert a whole slice at `at`. `s` must not alias `v`'s buffer — every caller passes either the
+/// seed arena or a freshly built fragment, so none do.
+buf_insert_slice (v: mut Vec U8) (at: Usz) (s: ByteSlice): Unit =
+    m = bs_len (ref s)
+    if m > 0usz then
+        n = v.len
+        var k = 0usz
+        while k < m do
+            push_ascii_byte v 0
+            k += 1usz
+        var i = n
+        while i > at do
+            array_insert v.data (i - 1usz + m) (deref_ptr (offset v.data (i - 1usz)))
+            i -= 1usz
+        var j = 0usz
+        while j < m do
+            array_insert v.data (at + j) (bs_byte (ref s) j)
+            j += 1usz
+
+/// Append the bytes of `[start, end)` of `b`.
+push_range (v: mut Vec U8) (b: ref ByteSlice) (start: Usz) (end: Usz): Unit =
+    var i = start
+    while i < end do
+        v.push (bs_byte b i)
+        i += 1usz
+
+push_slice (v: mut Vec U8) (s: ByteSlice): Unit = push_range v (ref s) 0usz (bs_len (ref s))
+
+/// `n` copies of one byte — the digit storms and the nesting bombs are built with this.
+push_repeat (v: mut Vec U8) (b: I32) (n: Usz): Unit =
+    var i = 0usz
+    while i < n do
+        push_ascii_byte v b
+        i += 1usz
+
+// --- the seed pool -----------------------------------------------------------------------------
+
+/// Every corpus file <= 64 KiB, concatenated into one arena, plus the spans that carve it back up
+/// and the indices of the ones that are known-valid JSON (`y_*.json`).
+///
+/// The two 100k-bracket depth bombs are the only files left out. The `y_` subset is singled out
+/// because the whitespace and token-swap mutations need something *valid* to start from — see
+/// `mutate`.
+type SeedPool =
+    arena: Vec U8
+    starts: Vec Usz
+    lens: Vec Usz
+    valid: Vec Usz
+
+/// What auto-drop calls when the pool goes out of scope. Without a *visible* Drop impl a struct is
+/// silently skipped by auto-drop and its Vecs leak with no diagnostic (AGENTS.md).
+impl drop_seedpool: Drop SeedPool with
+    drop (p: mut SeedPool) =
+        Drop.drop (mut p.arena)
+        Drop.drop (mut p.starts)
+        Drop.drop (mut p.lens)
+        Drop.drop (mut p.valid)
+
+usz_at (v: ref Vec Usz) (i: Usz): Usz = deref_ptr (offset v.data i)
+
+pool_len (p: ref SeedPool): Usz = p.starts.len ()
+pool_valid_len (p: ref SeedPool): Usz = p.valid.len ()
+
+pool_seed (p: ref SeedPool) (i: Usz): ByteSlice =
+    byteslice (offset p.arena.data (usz_at p.starts i)) (usz_at p.lens i)
+
+/// A uniformly chosen seed, and one chosen from the valid subset.
+any_seed (p: ref SeedPool) (rng: mut Rand): ByteSlice =
+    pool_seed p (rand_index rng (pool_len p))
+
+valid_seed (p: ref SeedPool) (rng: mut Rand): ByteSlice =
+    pool_seed p (usz_at p.valid (rand_index rng (pool_valid_len p)))
+
+load_seeds (manifest: ref String): SeedPool =
+    var arena: Vec U8 = Vec.empty ()
+    var starts: Vec Usz = Vec.empty ()
+    var lens: Vec Usz = Vec.empty ()
+    var valid: Vec Usz = Vec.empty ()
+
+    var lines = corpus_lines manifest
+    var i = 0usz
+    while i < lines.len () do
+        path = line_ref (ref lines) i
+        f = corpus_load path
+        if corpus_ok (ref f) and corpus_len (ref f) <= 65536usz then
+            b = corpus_bytes (ref f)
+            starts.push (arena.len ())
+            lens.push (corpus_len (ref f))
+            push_slice (mut arena) b
+            if is_y_file path then valid.push (starts.len () - 1usz)
+        corpus_free (ref f)
+        i += 1usz
+    Drop.drop (mut lines)
+
+    SeedPool arena starts lens valid
+
+// --- random helpers ----------------------------------------------------------------------------
+
+/// An index in `0 .. n-1`, as a Usz. `rand_below` is U64-shaped and lengths are Usz, and the casts
+/// only go one way each (JSON_PLAN §10), so the conversion lives here rather than at 20 call sites.
+rand_index (rng: mut Rand) (n: Usz): Usz = Usz (rand_below rng (U64 n))
+
+u64_to_i32 (v: U64): I32 = I32 (I64 (Usz v))
+
+/// The bytes JSON's grammar actually turns on: `0123456789.eE+-,:[]{}"\` and the three spaces.
+///
+/// A *uniform* random byte is almost never one of these, and that matters more than it sounds:
+/// mutation-testing this lane (J6) found that a parser bug which accepts a leading zero (`01`)
+/// survived 2000 cases, because producing `01` inside an otherwise valid document means inserting
+/// specifically a `0` specifically before a digit — 1 chance in 256 of the byte alone. Drawing half
+/// the inserted bytes from the grammar's own alphabet is what turns that from a lottery into a test.
+structural_byte (rng: mut Rand): I32 =
+    i = rand_below rng 26
+    if i < 10 then u64_to_i32 (48 + i)              // '0'..'9'
+    else if i == 10 then 46                         // '.'
+    else if i == 11 then 101                        // 'e'
+    else if i == 12 then 69                         // 'E'
+    else if i == 13 then 43                         // '+'
+    else if i == 14 then 45                         // '-'
+    else if i == 15 then 44                         // ','
+    else if i == 16 then 58                         // ':'
+    else if i == 17 then 91                         // '['
+    else if i == 18 then 93                         // ']'
+    else if i == 19 then 123                        // '{'
+    else if i == 20 then 125                        // '}'
+    else if i == 21 then 34                         // '"'
+    else if i == 22 then 92                         // '\'
+    else if i == 23 then 32                         // ' '
+    else if i == 24 then 9                          // tab
+    else 10                                         // newline
+
+/// A byte for a flip or an insertion: `pct` percent from the grammar's alphabet, else uniform.
+random_byte (rng: mut Rand) (pct: U64): U8 =
+    if rand_below rng 100 < pct then U8 (Usz (structural_byte rng))
+    else U8 (rand_below rng 256)
+
+// --- targeted injections -----------------------------------------------------------------------
+//
+// Fragments that are *almost* right. Random byte flips rarely produce a lone surrogate or an
+// overlong encoding, and those are exactly the places a JSON parser goes wrong — so they get
+// injected on purpose rather than waited for.
+
+injection_count (): U64 = 26
+
+make_injection (frag: mut Vec U8) (which: U64): Unit =
+    if which == 0 then push_string frag (ref "\\u")                    // a truncated escape
+    else if which == 1 then push_string frag (ref "\\uD8")             // ... more truncated
+    else if which == 2 then push_string frag (ref "\\u00")
+    else if which == 3 then push_string frag (ref "\\uD800")           // a lone high surrogate
+    else if which == 4 then push_string frag (ref "\\uDC00")           // a lone low surrogate, first
+    else if which == 5 then push_string frag (ref "\\uD800\\uD800")    // two highs
+    else if which == 6 then push_string frag (ref "\\uDBFF\\uDFFF")    // a *valid* astral pair — the
+                                                                       // accept side of the same code
+    else if which == 7 then push_string frag (ref "\\x41")             // not a JSON escape
+    else if which == 8 then
+        push_ascii_byte frag 192                                       // overlong '/' (2 bytes)
+        push_ascii_byte frag 175
+    else if which == 9 then
+        push_ascii_byte frag 224                                       // overlong '/' (3 bytes)
+        push_ascii_byte frag 128
+        push_ascii_byte frag 175
+    else if which == 10 then
+        push_ascii_byte frag 240                                       // overlong euro sign
+        push_ascii_byte frag 130
+        push_ascii_byte frag 130
+        push_ascii_byte frag 172
+    else if which == 11 then
+        push_ascii_byte frag 237                                       // CESU-8: a surrogate in UTF-8
+        push_ascii_byte frag 160
+        push_ascii_byte frag 128
+    else if which == 12 then
+        push_ascii_byte frag 244                                       // past U+10FFFF
+        push_ascii_byte frag 144
+        push_ascii_byte frag 128
+        push_ascii_byte frag 128
+    else if which == 13 then push_ascii_byte frag 128                  // a lone continuation byte
+    else if which == 14 then
+        push_ascii_byte frag 255                                       // a UTF-16 BOM
+        push_ascii_byte frag 254
+    else if which == 15 then
+        push_ascii_byte frag 239                                       // a UTF-8 BOM
+        push_ascii_byte frag 187
+        push_ascii_byte frag 191
+    else if which == 16 then push_repeat frag 49 400usz                // a digit storm
+    else if which == 17 then
+        push_ascii_byte frag 45
+        push_repeat frag 57 400usz
+    else if which == 18 then
+        push_string frag (ref "1e")                                    // an exponent past every int type
+        push_repeat frag 57 30usz
+    else if which == 19 then
+        push_string frag (ref "0.")
+        push_repeat frag 48 400usz
+        push_ascii_byte frag 49
+    else if which == 20 then
+        push_repeat frag 49 400usz
+        push_ascii_byte frag 46
+        push_repeat frag 49 400usz
+    else if which == 21 then push_repeat frag 91 1000usz               // a nesting bomb, capped: the
+                                                                       // depth limit must catch it
+    else if which == 22 then
+        var k = 0usz
+        while k < 1000usz do
+            push_string frag (ref "{\"a\":")
+            k += 1usz
+    else if which == 23 then push_ascii_byte frag 0                    // a raw NUL
+    else if which == 24 then push_ascii_byte frag 31                   // a raw control byte
+    else push_ascii_byte frag 127                                      // DEL — legal, and the trick
+                                                                       // question
+
+inject (out: mut Vec U8) (rng: mut Rand): Unit =
+    var frag: Vec U8 = Vec.empty ()
+    make_injection (mut frag) (rand_below rng (injection_count ()))
+    at = rand_index rng (out.len + 1usz)
+    buf_insert_slice out at (buf_slice (ref frag))
+    Drop.drop (mut frag)
+
+// --- token swaps -------------------------------------------------------------------------------
+//
+// Take a document that is *known valid*, find a real token in it, and replace that token with one
+// that sits just outside the grammar. This is the only mutation here that is aware of JSON's
+// structure, and mutation-testing the lane is what proved it necessary (J6): a parser bug accepting
+// a leading zero (`01`) survived thousands of byte-level cases, because reaching it by byte flips
+// means landing a `0` immediately before a digit *in an otherwise valid document* — roughly a
+// 1-in-50,000 shot. Swapping a whole token gets there on the first try.
+//
+// Every trap below is invalid JSON and serde_json rejects all of them; if we accept one, the lane
+// says so on the spot. (`"􏿿"` is the exception and is deliberately valid — an astral
+// pair is the *accept* side of the same code path, and a parser that rejects it is just as broken.)
+
+number_trap_count (): U64 = 20
+
+push_number_trap (out: mut Vec U8) (which: U64): Unit =
+    if which == 0 then push_string out (ref "01")
+    else if which == 1 then push_string out (ref "-01")
+    else if which == 2 then push_string out (ref "00")
+    else if which == 3 then push_string out (ref "1.")
+    else if which == 4 then push_string out (ref ".5")
+    else if which == 5 then push_string out (ref "-.5")
+    else if which == 6 then push_string out (ref "+1")
+    else if which == 7 then push_string out (ref "1e")
+    else if which == 8 then push_string out (ref "1e+")
+    else if which == 9 then push_string out (ref "1.e5")
+    else if which == 10 then push_string out (ref "0.e1")
+    else if which == 11 then push_string out (ref "1.2.3")
+    else if which == 12 then push_string out (ref "0x1")
+    else if which == 13 then push_string out (ref "1_000")
+    else if which == 14 then push_string out (ref "Infinity")
+    else if which == 15 then push_string out (ref "-Infinity")
+    else if which == 16 then push_string out (ref "NaN")
+    else if which == 17 then push_string out (ref "-")
+    else if which == 18 then push_string out (ref "1e309")
+    else push_string out (ref "2.")
+
+string_trap_count (): U64 = 14
+
+push_string_trap (out: mut Vec U8) (which: U64): Unit =
+    if which == 0 then push_string out (ref "\"\\uD800\"")
+    else if which == 1 then push_string out (ref "\"\\uDC00\"")
+    else if which == 2 then push_string out (ref "\"\\uD800\\uD800\"")
+    else if which == 3 then push_string out (ref "\"\\u00\"")
+    else if which == 4 then push_string out (ref "\"\\uZZZZ\"")
+    else if which == 5 then push_string out (ref "\"\\q\"")
+    else if which == 6 then push_string out (ref "\"\\x41\"")
+    else if which == 7 then push_string out (ref "\"\\\"")             // an escaped closing quote
+    else if which == 8 then push_string out (ref "\"unterminated")
+    else if which == 9 then
+        push_ascii_byte out 34                                         // "<overlong '/'>"
+        push_ascii_byte out 192
+        push_ascii_byte out 175
+        push_ascii_byte out 34
+    else if which == 10 then
+        push_ascii_byte out 34                                         // "<CESU-8 surrogate>"
+        push_ascii_byte out 237
+        push_ascii_byte out 160
+        push_ascii_byte out 128
+        push_ascii_byte out 34
+    else if which == 11 then
+        push_ascii_byte out 34                                         // a raw control byte in a string
+        push_ascii_byte out 31
+        push_ascii_byte out 34
+    else if which == 12 then push_string out (ref "'single'")
+    else push_string out (ref "\"\\uDBFF\\uDFFF\"")                    // valid: the accept side
+
+is_digit (c: I32): Bool = c >= 48 and c <= 57
+
+/// `.eE+-` — the bytes that keep a number lexeme going.
+is_num_byte (c: I32): Bool = c == 46 or c == 101 or c == 69 or c == 43 or c == 45
+
+/// The spans of one kind of *token* in a JSON document — not of the text that merely looks like one.
+///
+/// A regex is not enough here, and the difference is the whole value of the mutation: `\d+` also
+/// matches the digits inside `"abc123"`, and replacing *those* with `01` yields `"abc01"`, which is
+/// still perfectly valid JSON that both parsers accept. The first version of this (in the Python
+/// driver) did exactly that and the lane stayed green against a parser that accepted `01`. So: scan,
+/// track whether we are inside a string, and only offer tokens that are really tokens. The walk is
+/// the same either way — a number is only a number *outside* a string — so `numbers` selects which
+/// of the two kinds is collected, not how the document is read.
+scan_tokens (b: ref ByteSlice) (starts: mut Vec Usz) (ends: mut Vec Usz) (numbers: Bool): Unit =
+    n = bs_len b
+    var i = 0usz
+    while i < n do
+        c = bs_get b i
+        if c == 34 then
+            // '"' — a string token, escapes and all.
+            var j = i + 1usz
+            var closed = false
+            while j < n and not closed do
+                d = bs_get b j
+                if d == 92 then j += 2usz                              // '\' — skip what it escapes
+                else if d == 34 then closed := true
+                else j += 1usz
+            if closed and not numbers then
+                starts.push i
+                ends.push (j + 1usz)
+            i := j + 1usz
+        else if is_digit c or (c == 45 and i + 1usz < n and is_digit (bs_get b (i + 1usz))) then
+            var j = i + 1usz
+            while j < n and (is_digit (bs_get b j) or is_num_byte (bs_get b j)) do
+                j += 1usz
+            if numbers then
+                starts.push i
+                ends.push j
+            i := j
+        else
+            i += 1usz
+
+/// A valid document with one real token replaced by one just outside the grammar.
+///
+/// A coin picks the kind; if the document has no token of that kind, the other kind gets a turn.
+/// False when it has neither, and then `out` is left untouched: the caller falls back to byte-level
+/// mutation rather than retrying, which keeps the mutation stream a pure function of the seed.
+token_swap (out: mut Vec U8) (rng: mut Rand) (p: ref SeedPool): Bool =
+    b = valid_seed p rng
+    var starts: Vec Usz = Vec.empty ()
+    var ends: Vec Usz = Vec.empty ()
+
+    var numbers = rand_below rng 2 == 0
+    scan_tokens (ref b) (mut starts) (mut ends) numbers
+    if starts.len () == 0usz then
+        numbers := not numbers
+        scan_tokens (ref b) (mut starts) (mut ends) numbers
+
+    swapped = starts.len () > 0usz
+    if swapped then
+        k = rand_index rng (starts.len ())
+        start = usz_at (ref starts) k
+        end = usz_at (ref ends) k
+        push_range out (ref b) 0usz start
+        if numbers then push_number_trap out (rand_below rng (number_trap_count ()))
+        else push_string_trap out (rand_below rng (string_trap_count ()))
+        push_range out (ref b) end (bs_len (ref b))
+
+    Drop.drop (mut starts)
+    Drop.drop (mut ends)
+    swapped
+
+// --- the mutator -------------------------------------------------------------------------------
+
+/// One of ` `, `\t`, `\n`, `\r`, or a run of all of them — the only mutation that can leave a valid
+/// document valid.
+push_whitespace (out: mut Vec U8) (rng: mut Rand) (at: Usz): Unit =
+    var frag: Vec U8 = Vec.empty ()
+    w = rand_below rng 5
+    if w == 0 then push_ascii_byte (mut frag) 32
+    else if w == 1 then push_ascii_byte (mut frag) 9
+    else if w == 2 then push_ascii_byte (mut frag) 10
+    else if w == 3 then push_ascii_byte (mut frag) 13
+    else
+        push_ascii_byte (mut frag) 32
+        push_ascii_byte (mut frag) 32
+        push_ascii_byte (mut frag) 10
+        push_ascii_byte (mut frag) 9
+        push_ascii_byte (mut frag) 32
+    buf_insert_slice out at (buf_slice (ref frag))
+    Drop.drop (mut frag)
+
+/// A known-valid document, mutated only with whitespace.
+///
+/// Without this the lane would be almost all garbage: one to four byte flips of a JSON file
+/// essentially always produce a non-JSON file, both parsers say ERR, and the *accept* path — where
+/// a disagreement actually costs a user something — would go untested. It is a real test in its own
+/// right, too: JSON's whitespace rules are a place parsers differ (a tab inside a number, a newline
+/// between a key and its colon), and about half of these cases come back invalid for exactly that
+/// reason.
+whitespace_case (out: mut Vec U8) (rng: mut Rand) (p: ref SeedPool): Unit =
+    push_slice out (valid_seed p rng)
+    n = 1 + rand_below rng 6
+    var k: U64 = 0
+    while k < n do
+        push_whitespace out rng (rand_index rng (out.len + 1usz))
+        k += 1
+
+/// A seed, then one to four byte-level edits of it.
+byte_case (out: mut Vec U8) (rng: mut Rand) (p: ref SeedPool): Unit =
+    push_slice out (any_seed p rng)
+    n = 1 + rand_below rng 4
+    var k: U64 = 0
+    while k < n do
+        if out.len == 0usz then push_slice out (any_seed p rng)
+        pick = rand_below rng 100
+        // Guarded on a non-empty buffer, not because the weights say so but because the corpus has
+        // an empty file in it (`n_structure_no_data.json`): a flip or a delete with nothing to flip
+        // or delete is an out-of-bounds write, and this is the one program that must not be the one
+        // crashing. (The Python driver had this hole — `randrange(0)` — and got away with it on
+        // odds.) An empty buffer falls through to the insert, which is what fills it.
+        if pick < 22 and out.len > 0usz then
+            buf_set out (rand_index rng out.len) (random_byte rng 40)
+        else if pick < 40 or out.len == 0usz then
+            buf_insert out (rand_index rng (out.len + 1usz)) (random_byte rng 50)
+        else if pick < 55 then
+            buf_delete out (rand_index rng out.len)
+        else if pick < 65 then
+            buf_truncate out (rand_index rng (out.len + 1usz))
+        else if pick < 78 then
+            // Splice a prefix of another seed in at a random point.
+            other = any_seed p rng
+            take = rand_index rng (bs_len (ref other) + 1usz)
+            buf_insert_slice out (rand_index rng (out.len + 1usz)) (bs_prefix (ref other) take)
+        else
+            inject out rng
+        k += 1
+    buf_truncate out 1048576usz                     // 1 MiB ceiling: a case, not a stress test
+
+/// One case: a seed, then one or more mutations of it.
+///
+/// The weights are the Python driver's: about one case in six is whitespace-only on a known-valid
+/// document, one in seven is a token swap, and the rest are byte-level.
+mutate (out: mut Vec U8) (rng: mut Rand) (p: ref SeedPool): Unit =
+    roll = rand_below rng 100
+    if roll < 17 then whitespace_case out rng p
+    else if roll < 32 and token_swap out rng p then ()
+    else byte_case out rng p
+
+// --- the lane ----------------------------------------------------------------------------------
+
+/// `<dir>/<name>`.
+join_path (dir: ref String) (name: ref String): String =
+    var v: Vec U8 = Vec.empty ()
+    push_string (mut v) dir
+    push_ascii_byte (mut v) 47                      // '/'
+    push_string (mut v) name
+    bytes = buf_slice (ref v)
+    s = line_string (ref bytes) 0usz (v.len ())
+    Drop.drop (mut v)
+    s
+
+print_u64 (v: U64): Unit =
+    var s = u64_string v
+    print s
+    Drop.drop (mut s)
+
+/// `count` mutated cases from `seed`: parse each one, and write the batch (for
+/// `json-oracle parsebatch`), our verdict per case (for run.sh's diff), and — before every parse —
+/// the case currently under the parser, which is what a crash or a hang leaves behind.
+fuzz_sweep (seed: U64) (count: U64) (manifest: ref String) (outdir: ref String): Bool =
+    var pool = load_seeds manifest
+    if pool_len (ref pool) == 0usz or pool_valid_len (ref pool) == 0usz then
+        println "fuzz: no corpus seeds (is tests/corpus.manifest fresh?)"
+        Drop.drop (mut pool)
+        return false
+
+    print "==> fuzz: "
+    print_u64 count
+    print " mutations of "
+    print_u64 (U64 (pool_len (ref pool)))
+    print " corpus seeds ("
+    print_u64 (U64 (pool_valid_len (ref pool)))
+    print " valid), seed "
+    print_u64 seed
+    println "  (override: JSON_SEED, JSON_FUZZ_N)"
+
+    var rng = rand_new seed
+    var current = join_path outdir (ref "fuzz-current.json")
+    var batch: Vec U8 = Vec.empty ()
+    var verdicts: Vec U8 = Vec.empty ()
+    var case_bytes: Vec U8 = Vec.empty ()
+
+    var accepted: U64 = 0
+    var ok = true
+    var i: U64 = 0
+    while ok and i < count do
+        buf_truncate (mut case_bytes) 0usz
+        mutate (mut case_bytes) (mut rng) (ref pool)
+
+        // The crash witness, on disk *before* the parser sees these bytes.
+        ok := corpus_write (ref current) (ref case_bytes)
+        if not ok then
+            print "fuzz: cannot write "
+            println current
+        else
+            // In-process, and that is the point: this process is the parser. It answers, or it dies.
+            good = parse_file_verdict (buf_slice (ref case_bytes)) (parse_opts_default ())
+
+            push_u32_le (mut batch) (U64 (case_bytes.len ()))
+            push_slice (mut batch) (buf_slice (ref case_bytes))
+
+            push_decimal (mut verdicts) i
+            if good then
+                push_string (mut verdicts) (ref " OK")
+                accepted += 1
+            else
+                push_string (mut verdicts) (ref " ERR")
+            push_ascii_byte (mut verdicts) 10
+        i += 1
+
+    if ok then
+        // Bound, not passed as `corpus_write (ref (join_path ...))`: a temporary is not a local, so
+        // auto-drop never sees it and the path String leaks. ASan caught exactly that here, which is
+        // the shortest possible demonstration of why the fuzz lane runs under it (AGENTS.md).
+        var cases_path = join_path outdir (ref "fuzz-cases.bin")
+        var ours_path = join_path outdir (ref "fuzz.ours")
+        ok := corpus_write (ref cases_path) (ref batch)
+            and corpus_write (ref ours_path) (ref verdicts)
+        if not ok then println "fuzz: cannot write the batch or the verdicts"
+        Drop.drop (mut cases_path)
+        Drop.drop (mut ours_path)
+
+    if ok then
+        // The accept count is not decoration. A mutator that only ever produces garbage agrees with
+        // the oracle on every case and proves nothing: both sides say ERR and the *accept* path is
+        // never exercised at all. If this number collapses toward zero, the lane has quietly stopped
+        // testing anything and the mutation weights above are what to look at.
+        print "==> fuzz: "
+        print_u64 count
+        print " cases generated, "
+        print_u64 accepted
+        println " of them valid JSON (accepted by us — run.sh asks serde_json)"
+
+    Drop.drop (mut case_bytes)
+    Drop.drop (mut verdicts)
+    Drop.drop (mut batch)
+    Drop.drop (mut current)
+    Drop.drop (mut pool)
+    ok
+
+read_u32_le (b: ref ByteSlice) (at: Usz): Usz =
+    Usz (bs_get b at)
+        + 256usz * Usz (bs_get b (at + 1usz))
+        + 65536usz * Usz (bs_get b (at + 2usz))
+        + 16777216usz * Usz (bs_get b (at + 3usz))
+
+/// Case `index` of a batch file, written to `out_path`.
+///
+/// This is how run.sh turns "the diff says case 4711" into a preserved, replayable case file under
+/// `tests/fuzz-failures/`. The bytes are the ones both parsers actually saw — extracted, not
+/// regenerated, so nothing about the replay depends on the PRNG still producing the same stream.
+fuzz_extract (batch_path: ref String) (index: U64) (out_path: ref String): Bool =
+    f = corpus_load batch_path
+    if not (corpus_ok (ref f)) then
+        print "fuzz-case: cannot read the batch file "
+        println batch_path
+        return false
+
+    b = corpus_bytes (ref f)
+    n = bs_len (ref b)
+    var one: Vec U8 = Vec.empty ()
+    var pos = 0usz
+    var k: U64 = 0
+    var found = false
+    while not found and pos + 4usz <= n do
+        len = read_u32_le (ref b) pos
+        pos += 4usz
+        if pos + len > n then
+            pos := n                                // truncated batch: stop, and report not-found
+        else
+            if k == index then
+                push_range (mut one) (ref b) pos (pos + len)
+                found := true
+            pos += len
+            k += 1
+
+    ok = found and corpus_write out_path (ref one)
+    if not found then println "fuzz-case: no such case in the batch file"
+    Drop.drop (mut one)
+    corpus_free (ref f)
+    ok

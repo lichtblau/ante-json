@@ -1,0 +1,583 @@
+// The parser: depth-limited recursive descent over a ByteSlice, single pass (JSON_PLAN §7.1).
+//
+// Bytes in, DOM out, or a `JsonErr` with the byte offset where it stopped. Every rejection in the
+// n_ corpus lands here.
+//
+// ## Three things shape this file
+//
+// **The parser never decodes a codepoint.** Outside strings the JSON grammar is pure ASCII, so any
+// byte >= 128 there is already an error and needs no interpretation. Inside strings, validated
+// bytes are *copied verbatim*. Decoding happens in exactly one direction — a `\uXXXX` escape,
+// through `utf8s_encode` — which is why the only Unicode this file imports is the scanner and the
+// encoder (JSON_PLAN §4).
+//
+// **The depth check precedes the recursion, not the other way round.** JSONTestSuite ships a file
+// of 100 000 open brackets whose entire purpose is to blow a naive parser's C stack. With the
+// check first, we return `ek_depth` at 129 frames deep and the stack never grows past that.
+//
+// **Error paths need no cleanup.** The compiler auto-drops (AGENTS.md), so a half-built `JsonDoc`
+// that never gets returned is freed when `jd_parse` unwinds. J3's work order says to free it by
+// hand; that advice predates auto-drop, and following it would double-free. The ASan lane replays
+// the whole corpus — including all 188 rejections — to prove the error paths are clean.
+//
+// Numbers: this file owns the number *token grammar* (so every `n_number_*` file rejects here)
+// and nothing else about numbers. `lex_number` produces a `NumTok` — a span into the input plus
+// saw-minus and saw-frac-or-exp — and `Local.Json.Num.num_value` turns it into a node. Which of
+// the three number tags a lexeme earns is entirely that file's business (J4, D2/D4).
+
+import Std.Vec.Vec, empty, push, len, clear, reserve, drop_vec
+import Std.C.memcpy
+import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_len, bs_get
+import Local.Util.Unicode.Utf8Strict.utf8s_scan_json_verbatim, utf8s_encode,
+    scan_reason, scan_offset, sr_end, sr_quote, sr_backslash, sr_control, sr_invalid
+import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, json_err, jd_new,
+    ek_utf8, ek_bom, ek_unexpected_byte, ek_unexpected_eof, ek_bad_escape, ek_lone_surrogate,
+    ek_control_char, ek_bad_number, ek_depth, ek_trailing, ek_dup_key,
+    jd_mk_null, jd_mk_bool, jd_mk_arr, jd_mk_obj, jd_arr_push,
+    jd_intern_bytes, jd_mk_str_bytes, jd_obj_push_id, jd_obj_has_key
+import Local.Json.Num.NumTok, copy_numtok, num_value
+
+export
+    ParseOpts, copy_parseopts, parse_opts_default, parse_opts,
+    jd_parse
+
+/// `max_depth` defaults to 128 — serde_json's default, and the alignment is deliberate (§1): the
+/// differential lane is only cheap if the two implementations agree on the debatable calls too.
+type ParseOpts =
+    max_depth: I32
+    reject_dup_keys: Bool
+
+impl copy_parseopts: Copy ParseOpts with (.*) = deref
+
+parse_opts_default (): ParseOpts = ParseOpts 128 false
+parse_opts (max_depth: I32) (reject_dup_keys: Bool): ParseOpts = ParseOpts max_depth reject_dup_keys
+
+/// Cursor + options + one reusable scratch buffer for string bodies.
+///
+/// The scratch is reused across every string in the document rather than allocated per string:
+/// strings do not nest, so by the time the next one starts the previous body has already been
+/// copied into the doc's pool.
+type Parser =
+    b: ByteSlice
+    pos: Usz
+    depth: I32
+    opts: ParseOpts
+    scratch: Vec U8
+
+impl drop_parser: Drop Parser with
+    drop (p: mut Parser) = Drop.drop (mut p.scratch)
+
+// --- cursor primitives ------------------------------------------------------------------------
+
+at_end (p: ref Parser): Bool = p.pos >= bs_len p.b
+peek (p: ref Parser): I32 = bs_get p.b p.pos
+byte_at (p: ref Parser) (i: Usz): I32 = bs_get p.b i
+remaining (p: ref Parser): Usz = bs_len p.b - p.pos
+
+/// Whitespace is exactly space, tab, LF, CR (JSON_PLAN §7.1). Not \f, not \v, not NBSP, not
+/// U+2028 — the n_ corpus probes every one of those impostors, and each must be a hard error.
+is_ws (c: I32): Bool = c == 32 or c == 9 or c == 10 or c == 13
+
+skip_ws (p: mut Parser): Unit =
+    n = bs_len p.b
+    while p.pos < n and is_ws (bs_get p.b p.pos) do
+        p.pos += 1usz
+
+err (p: ref Parser) (kind: I32): JsonErr = json_err kind p.pos
+
+// --- entry point ------------------------------------------------------------------------------
+
+/// Parse a whole document: optional whitespace, one value, optional whitespace, end of input.
+///
+/// Returns the doc *and* its root id. Anything left over after the value is `ek_trailing` (D10) —
+/// a JSON text is one value, not a stream of them.
+jd_parse (b: ByteSlice) (opts: ParseOpts): Result (JsonDoc, U32) JsonErr =
+    var d = jd_new ()
+    var p = Parser b 0usz 0 opts (Vec.empty ())
+
+    // The BOM is rejected, and with its own error kind so the message can say so (D9). RFC 8259
+    // §8.1: a JSON text MUST NOT begin with one. It is *well-formed UTF-8* — the validator is right
+    // to accept it — which is exactly why rejecting it is the parser's job, not Unicode's.
+    if starts_with_bom p then return Error (json_err (ek_bom ()) 0usz)
+
+    skip_ws (mut p)
+    if at_end p then return Error (err p (ek_unexpected_eof ()))
+
+    match parse_value (mut p) (mut d)
+    | Error e -> Error e
+    | Ok root ->
+        skip_ws (mut p)
+        if not (at_end p) then Error (err p (ek_trailing ()))
+        else Ok (d, root)
+
+starts_with_bom (p: ref Parser): Bool =
+    bs_len p.b >= 3usz
+        and byte_at p 0usz == 239
+        and byte_at p 1usz == 187
+        and byte_at p 2usz == 191
+
+// --- values -----------------------------------------------------------------------------------
+
+parse_value (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    if at_end p then return Error (err p (ek_unexpected_eof ()))
+    c = peek p
+    if c == 123 then parse_object p d          // {
+    else if c == 91 then parse_array p d       // [
+    else if c == 34 then parse_string p d      // "
+    else if c == 116 then parse_lit_true p d   // t
+    else if c == 102 then parse_lit_false p d  // f
+    else if c == 110 then parse_lit_null p d   // n
+    else if c == 45 or (c >= 48 and c <= 57) then parse_number p d   // - or digit
+    else Error (err p (ek_unexpected_byte ()))
+
+/// `true` / `false` / `null`, byte-exact and case-sensitive. Running out of input mid-literal is
+/// `ek_unexpected_eof`; a wrong byte is `ek_unexpected_byte` *at that byte*, which is what makes
+/// the offset useful ("`tru3` — column 4", not "column 1").
+expect_lit (p: mut Parser) (b0: I32) (b1: I32) (b2: I32) (b3: I32) (n: Usz): Result Unit JsonErr =
+    if remaining p < n then
+        p.pos := bs_len p.b
+        return Error (err p (ek_unexpected_eof ()))
+    if byte_at p p.pos != b0 then return Error (err p (ek_unexpected_byte ()))
+    p.pos += 1usz
+    if byte_at p p.pos != b1 then return Error (err p (ek_unexpected_byte ()))
+    p.pos += 1usz
+    if byte_at p p.pos != b2 then return Error (err p (ek_unexpected_byte ()))
+    p.pos += 1usz
+    if n == 4usz then
+        if byte_at p p.pos != b3 then return Error (err p (ek_unexpected_byte ()))
+        p.pos += 1usz
+    Ok ()
+
+parse_lit_true (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    match expect_lit p 116 114 117 101 4usz          // t r u e
+    | Error e -> Error e
+    | Ok _ -> Ok (jd_mk_bool d true)
+
+parse_lit_false (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    // 5 bytes: check the leading 'f' here, then "alse" through the 4-byte path.
+    if remaining p < 5usz then
+        p.pos := bs_len p.b
+        return Error (err p (ek_unexpected_eof ()))
+    p.pos += 1usz                                     // f
+    match expect_lit p 97 108 115 101 4usz            // a l s e
+    | Error e -> Error e
+    | Ok _ -> Ok (jd_mk_bool d false)
+
+parse_lit_null (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    match expect_lit p 110 117 108 108 4usz          // n u l l
+    | Error e -> Error e
+    | Ok _ -> Ok (jd_mk_null d)
+
+// --- composites -------------------------------------------------------------------------------
+
+/// Depth is incremented and checked **before** recursing. That ordering is the whole defence
+/// against the 100 000-bracket bombs: we never build a C stack frame we are about to reject.
+///
+/// Returns true if there is room to descend. A Bool, not a `Result`, because a `match` used as a
+/// *statement* swallows the statements that follow it into its last arm (AGENTS.md) — a plain `if`
+/// keeps the control flow honest.
+enter (p: mut Parser): Bool =
+    p.depth += 1
+    p.depth <= p.opts.max_depth
+
+parse_array (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    if not (enter p) then return Error (err p (ek_depth ()))
+
+    p.pos += 1usz                                     // past '['
+    arr = jd_mk_arr d
+
+    skip_ws (mut p)
+    if at_end p then return Error (err p (ek_unexpected_eof ()))
+    // ']' — the empty array
+    if peek p == 93 then
+        p.pos += 1usz
+        p.depth -= 1
+        return Ok arr
+
+    var done = false
+    var failed: JsonErr = json_err 0 0usz
+    var ok = true
+    while not done do
+        // An element. `[,1]` lands here on the comma and is an unexpected byte, as it should be.
+        match parse_value p d
+        | Error e ->
+            failed := e
+            ok := false
+            done := true
+        | Ok elem ->
+            jd_arr_push d arr elem
+            skip_ws (mut p)
+            if at_end p then
+                failed := err p (ek_unexpected_eof ())
+                ok := false
+                done := true
+            else
+                c = peek p
+                // ',' — another element must follow
+                if c == 44 then
+                    p.pos += 1usz
+                    skip_ws (mut p)
+                    // `[1,]` now meets ']' as a *value* and is rejected there.
+                // ']'
+                else if c == 93 then
+                    p.pos += 1usz
+                    p.depth -= 1
+                    done := true
+                else
+                    // `[1 2]`: no separator.
+                    failed := err p (ek_unexpected_byte ())
+                    ok := false
+                    done := true
+
+    if ok then Ok arr else Error failed
+
+parse_object (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    if not (enter p) then return Error (err p (ek_depth ()))
+
+    p.pos += 1usz                                     // past '{'
+    obj = jd_mk_obj d
+
+    skip_ws (mut p)
+    if at_end p then return Error (err p (ek_unexpected_eof ()))
+    // '}' — the empty object
+    if peek p == 125 then
+        p.pos += 1usz
+        p.depth -= 1
+        return Ok obj
+
+    var done = false
+    var failed: JsonErr = json_err 0 0usz
+    var ok = true
+    while not done do
+        skip_ws (mut p)
+        if at_end p then
+            failed := err p (ek_unexpected_eof ())
+            ok := false
+            done := true
+        else if peek p != 34 then
+            // Keys must be strings: `{1:2}` and `{"a":1,}` (the trailing comma meets '}') stop here.
+            failed := err p (ek_unexpected_byte ())
+            ok := false
+            done := true
+        else
+            key_open = p.pos
+            match scan_string_body p
+            | Error e ->
+                failed := e
+                ok := false
+                done := true
+            | Ok _ ->
+                match jd_intern_bytes d p.scratch.data p.scratch.len
+                | Error e ->
+                    failed := e
+                    ok := false
+                    done := true
+                | Ok key_id ->
+                    // Duplicate keys are kept by default (D7) and resolved last-wins by
+                    // `jd_obj_get`. `reject_dup_keys` upgrades them to an error, reported at the
+                    // *duplicate key's opening quote* — the actionable offset.
+                    if p.opts.reject_dup_keys and jd_obj_has_key d obj key_id then
+                        failed := json_err (ek_dup_key ()) key_open
+                        ok := false
+                        done := true
+                    else
+                        skip_ws (mut p)
+                        if at_end p then
+                            failed := err p (ek_unexpected_eof ())
+                            ok := false
+                            done := true
+                        // ':'  — `{"a" 1}`
+                        else if peek p != 58 then
+                            failed := err p (ek_unexpected_byte ())
+                            ok := false
+                            done := true
+                        else
+                            p.pos += 1usz
+                            skip_ws (mut p)
+                            // `{"a":}` meets '}' as a value and is rejected there.
+                            match parse_value p d
+                            | Error e ->
+                                failed := e
+                                ok := false
+                                done := true
+                            | Ok val ->
+                                jd_obj_push_id d obj key_id val
+                                skip_ws (mut p)
+                                if at_end p then
+                                    failed := err p (ek_unexpected_eof ())
+                                    ok := false
+                                    done := true
+                                else
+                                    c = peek p
+                                    // ','
+                                    if c == 44 then
+                                        p.pos += 1usz
+                                    // '}'
+                                    else if c == 125 then
+                                        p.pos += 1usz
+                                        p.depth -= 1
+                                        done := true
+                                    else
+                                        failed := err p (ek_unexpected_byte ())
+                                        ok := false
+                                        done := true
+
+    if ok then Ok obj else Error failed
+
+// --- strings ----------------------------------------------------------------------------------
+
+parse_string (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    match scan_string_body p
+    | Error e -> Error e
+    | Ok _ -> jd_mk_str_bytes d p.scratch.data p.scratch.len
+
+/// Read a string body into `p.scratch`, unescaped. `p.pos` is at the opening quote on entry and
+/// just past the closing quote on success.
+///
+/// The loop alternates two states: a **verbatim run**, bulk-copied in one `memcpy`, and an
+/// **escape**. `utf8s_scan_json_verbatim` finds the end of each run *and validates it on the way*,
+/// so the parser never walks a run twice and never pushes a byte at a time — which is also what
+/// keeps a big string body from being accidentally quadratic.
+scan_string_body (p: mut Parser): Result Unit JsonErr =
+    p.scratch.clear ()
+    p.pos += 1usz                                     // past the opening quote
+
+    var done = false
+    var failed: JsonErr = json_err 0 0usz
+    var ok = true
+    while not done do
+        res = utf8s_scan_json_verbatim p.b p.pos
+        stop = scan_offset (ref res)
+        why = scan_reason (ref res)
+
+        append_span p stop                            // the run [p.pos, stop) — one memcpy
+        p.pos := stop
+
+        if why == sr_quote () then
+            p.pos += 1usz
+            done := true
+        else if why == sr_end () then
+            // Ran off the end of input: the string was never closed.
+            failed := json_err (ek_unexpected_eof ()) stop
+            ok := false
+            done := true
+        else if why == sr_control () then
+            // A raw control byte 0..31. Note 127 (DEL) is NOT one: it is legal, and scans through.
+            failed := json_err (ek_control_char ()) stop
+            ok := false
+            done := true
+        else if why == sr_invalid () then
+            failed := json_err (ek_utf8 ()) stop
+            ok := false
+            done := true
+        else
+            match parse_escape p
+            | Error e ->
+                failed := e
+                ok := false
+                done := true
+            | Ok _ -> ()
+
+    if ok then Ok () else Error failed
+
+/// Bulk-copy the bytes `[p.pos, stop)` into the scratch buffer.
+append_span (p: mut Parser) (stop: Usz): Unit =
+    n = stop - p.pos
+    if n > 0usz then
+        p.scratch.reserve n
+        ignore (memcpy (offset p.scratch.data p.scratch.len) (offset p.b.data p.pos) n)
+        p.scratch.len := p.scratch.len + n
+
+push_scratch (p: mut Parser) (c: I32): Unit = p.scratch.push (U8 (Usz c))
+
+/// `p.pos` is at the backslash on entry, past the whole escape on success.
+///
+/// Exactly nine escapes exist. Anything else — an uppercase `\U`, a `\x`, a raw newline after the
+/// backslash — is `ek_bad_escape` at the offending byte.
+parse_escape (p: mut Parser): Result Unit JsonErr =
+    esc_start = p.pos
+    p.pos += 1usz                                     // past '\'
+    if at_end p then return Error (err p (ek_unexpected_eof ()))
+
+    c = peek p
+    if c == 34 then
+        push_scratch p 34                             // \"
+        p.pos += 1usz
+        Ok ()
+    else if c == 92 then
+        push_scratch p 92                             // \\
+        p.pos += 1usz
+        Ok ()
+    else if c == 47 then
+        push_scratch p 47                             // \/  (legal; the serializer does not emit it)
+        p.pos += 1usz
+        Ok ()
+    else if c == 98 then
+        push_scratch p 8                              // \b
+        p.pos += 1usz
+        Ok ()
+    else if c == 102 then
+        push_scratch p 12                             // \f
+        p.pos += 1usz
+        Ok ()
+    else if c == 110 then
+        push_scratch p 10                             // \n
+        p.pos += 1usz
+        Ok ()
+    else if c == 114 then
+        push_scratch p 13                             // \r
+        p.pos += 1usz
+        Ok ()
+    else if c == 116 then
+        push_scratch p 9                              // \t
+        p.pos += 1usz
+        Ok ()
+    else if c == 117 then
+        parse_unicode_escape p esc_start              // \uXXXX
+    else
+        Error (err p (ek_bad_escape ()))
+
+/// `\uXXXX`, including surrogate pairs. `p.pos` is at the `u`.
+///
+/// A high surrogate MUST be followed by `\u` and a low surrogate; a low surrogate may not appear
+/// first (D6). Both failures are `ek_lone_surrogate`, reported at the *start of the escape* rather
+/// than wherever the scan happened to stop — that is the byte a human would go fix.
+///
+/// Note what is NOT special-cased: `\u0000` is legal, and puts a real NUL byte in the body. String
+/// bodies are length-based, so that is safe — as long as nothing downstream ever hands one to a C
+/// string function, which is why key comparison is byte-wise everywhere.
+parse_unicode_escape (p: mut Parser) (esc_start: Usz): Result Unit JsonErr =
+    p.pos += 1usz                                     // past 'u'
+    match read_hex4 p
+    | Error e -> return Error e
+    | Ok cp ->
+        if cp >= 55296 and cp <= 56319 then
+            // A high surrogate: a `\uDC00`-`\uDFFF` escape must follow, immediately.
+            if remaining p < 2usz
+                or byte_at p p.pos != 92
+                or byte_at p (p.pos + 1usz) != 117 then
+                return Error (json_err (ek_lone_surrogate ()) esc_start)
+            p.pos += 2usz                             // past '\' 'u'
+            match read_hex4 p
+            | Error e -> Error e
+            | Ok lo ->
+                if lo < 56320 or lo > 57343 then
+                    Error (json_err (ek_lone_surrogate ()) esc_start)
+                else
+                    utf8s_encode (65536 + (cp - 55296) * 1024 + (lo - 56320)) (mut p.scratch)
+                    Ok ()
+        else if cp >= 56320 and cp <= 57343 then
+            // A low surrogate with no high one before it.
+            Error (json_err (ek_lone_surrogate ()) esc_start)
+        else
+            utf8s_encode cp (mut p.scratch)
+            Ok ()
+
+/// Exactly four hex digits, case-insensitive. Fewer than four bytes left is EOF; a non-hex byte is
+/// a bad escape, at that byte.
+read_hex4 (p: mut Parser): Result I32 JsonErr =
+    if remaining p < 4usz then
+        p.pos := bs_len p.b
+        return Error (err p (ek_unexpected_eof ()))
+
+    var acc = 0
+    var i = 0
+    while i < 4 do
+        v = hex_val (peek p)
+        if v < 0 then return Error (err p (ek_bad_escape ()))
+        acc := acc * 16 + v
+        p.pos += 1usz
+        i += 1
+    Ok acc
+
+/// A hex digit's value, or -1. Decimal throughout, because Ante has no hex literals: '0'..'9' are
+/// 48..57, 'A'..'F' are 65..70, 'a'..'f' are 97..102.
+hex_val (c: I32): I32 =
+    if c >= 48 and c <= 57 then c - 48
+    else if c >= 65 and c <= 70 then c - 55
+    else if c >= 97 and c <= 102 then c - 87
+    else 0 - 1
+
+// --- numbers (token grammar only; J4 does the conversion) --------------------------------------
+
+/// `[ "-" ] ( "0" | 1-9 *digit ) [ "." 1*digit ] [ ("e"|"E") ["+"|"-"] 1*digit ]`
+///
+/// Enforced byte by byte, with `ek_bad_number` at the offending byte. The cases that matter, and
+/// that JSONTestSuite checks one by one: a leading zero may not be followed by a digit (`01`), a
+/// `.` must have a digit on each side (`1.`, `.5`, `1.e5`, `0.e1`), and an exponent must have at
+/// least one digit (`1e`, `1e+`).
+///
+/// `+1`, `.5`, `Infinity` and `NaN` never reach here at all — `parse_value` does not route `+`,
+/// `.`, `I` or `N` to a number — so they reject as `ek_unexpected_byte`. Rejected either way,
+/// which is what the corpus asks; the kind is our own choice, and the error-offset vectors pin it.
+lex_number (p: mut Parser): Result NumTok JsonErr =
+    start = p.pos
+    var saw_minus = false
+    var saw_frac_or_exp = false
+
+    // '-'
+    if peek p == 45 then
+        saw_minus := true
+        p.pos += 1usz
+        if at_end p then return Error (err p (ek_bad_number ()))
+
+    // The integer part.
+    c = peek p
+    // '0'
+    if c == 48 then
+        p.pos += 1usz
+        // "01" — a leading zero may not be followed by a digit.
+        //
+        // Catching it *here* is about the diagnostic, not the verdict: `01` and `[01]` reject
+        // either way, because the stranded `1` falls out as trailing garbage or as an unexpected
+        // byte. What this line buys is `ek_bad_number` at the offending digit instead of a
+        // baffling `ek_trailing` further along. J6 proved that the hard way — deleting this check
+        // changes no verdict anywhere in the corpus or the fuzz lane, and only the error-offset
+        // vectors notice. Which is exactly why those vectors are a separate lane.
+        if not (at_end p) and is_digit (peek p) then
+            return Error (err p (ek_bad_number ()))
+    // '1'..'9'
+    else if c >= 49 and c <= 57 then
+        skip_digits p
+    else
+        return Error (err p (ek_bad_number ()))  // "-" alone, "-.5", "-x"
+
+    // The fraction.
+    // '.'
+    if not (at_end p) and peek p == 46 then
+        saw_frac_or_exp := true
+        p.pos += 1usz
+        if at_end p or not (is_digit (peek p)) then
+            return Error (err p (ek_bad_number ()))    // "1.", "1.e5", "2.", "0.e1"
+        skip_digits p
+
+    // The exponent.
+    if not (at_end p) then
+        e = peek p
+        // 'e' | 'E'
+        if e == 101 or e == 69 then
+            saw_frac_or_exp := true
+            p.pos += 1usz
+            if not (at_end p) then
+                s = peek p
+                if s == 43 or s == 45 then p.pos += 1usz     // '+' | '-'
+            if at_end p or not (is_digit (peek p)) then
+                return Error (err p (ek_bad_number ()))  // "1e", "1e+"
+            skip_digits p
+
+    Ok (NumTok start p.pos saw_minus saw_frac_or_exp)
+
+is_digit (c: I32): Bool = c >= 48 and c <= 57
+
+skip_digits (p: mut Parser): Unit =
+    n = bs_len p.b
+    while p.pos < n and is_digit (bs_get p.b p.pos) do
+        p.pos += 1usz
+
+/// Lex the token, then hand the span to `Num.num_value`, which owns every decision about *which*
+/// number it is (D2, D4). The parser deliberately knows none of them: it knows the grammar, and
+/// the span it validated is the exact input `f64::from_str` will see, byte for byte.
+parse_number (p: mut Parser) (d: mut JsonDoc): Result U32 JsonErr =
+    match lex_number p
+    | Error e -> Error e
+    | Ok tok -> num_value d p.b tok

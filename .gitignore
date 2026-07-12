@@ -1,0 +1,24 @@
+docs/
+AGENTS.md
+
+# Build artifacts. `ante build` drops the binary and its generated C at the repo root; run.sh
+# removes both, but a bare `ante build` will not.
+/ante-json
+/a.out.c
+build.log
+
+# Cargo output. `tests/oracle/vendor/` is deliberately NOT ignored — it is the committed crate
+# source that lets the oracle build --offline (JSON_PLAN §9.3).
+target/
+
+# Written by run.sh on every run (find tests/corpus -type f | sort).
+/tests/corpus.manifest
+
+# Python bytecode from the generators and the fuzz mutator.
+__pycache__/
+
+# Preserved failing fuzz cases (J6).
+/tests/fuzz-failures/
+
+# J1 differential lane scratch (batch files, verdicts, diffs).
+/tests/tmp/
