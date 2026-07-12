@@ -1,0 +1,93 @@
+# Builds ante-json and runs the full test gate (./run.sh) on every PR and every push to main.
+#
+# The Ante compiler comes from a bare docker image published by the compiler repo's release
+# workflow (lichtblau/ante, branch `fork`): a static-musl `ante` binary plus the precompiled
+# `minicoro.o` it links into every program. The image contains nothing else — no shell, no
+# libc — so it is not run; the two artifacts are copied out of it.
+#
+# Two paths are BAKED INTO that binary when the compiler itself is built (option_env! in the
+# compiler's src/paths.rs — there is no runtime override):
+#   * minicoro.o at /minicoro.o                         (set explicitly by its release workflow)
+#   * the stdlib at /home/runner/work/ante/ante/stdlib  (the compiler repo's own CI workspace)
+# The image ships no stdlib (.an sources), so we check out the compiler repo at the same
+# commit and materialize both paths on the runner before building.
+#
+# One wrinkle, worked around in the "cc link shim" step below: the compiler at this commit
+# PREDATES ANTE_LINK_ARGS support (the `fork` branch tip has no "minimal Rust interop
+# support" commit), so it ignores the env var run.sh uses to put the Rust micro-shim
+# staticlib on the link line, and the link fails with undefined jsn_* references. Since
+# scripts/lib.sh resolves JSON_REAL_CC from the unmodified PATH, we interpose a cc wrapper
+# that appends $ANTE_LINK_ARGS after the object file when linking. Once an image built from
+# a compiler WITH ANTE_LINK_ARGS support is published, that step can be deleted (leaving it
+# is harmless — the same .a and -l flags twice on a link line are benign).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # The compiler commit. It also names the image tag (static-musl-$ANTE_COMMIT), so bumping
+  # the compiler is this one line — but only to a commit whose release workflow published an
+  # image, and mind that the stdlib checkout below moves with it.
+  ANTE_COMMIT: 7a2d863c49cf579f4554f49a0f5d17688b489dba
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The stdlib sources, from the compiler repo at the exact commit the image was built
+      # from. Lives at ante-compiler/ inside the workspace, which is safe: `ante build` only
+      # eagerly parses .an files under the *project's* src/, and run.sh's corpus walk and
+      # firewall grep are scoped to tests/ and src/ respectively.
+      - uses: actions/checkout@v4
+        with:
+          repository: lichtblau/ante
+          ref: ${{ env.ANTE_COMMIT }}
+          path: ante-compiler
+          sparse-checkout: stdlib
+
+      - name: Extract ante and minicoro.o from the compiler image
+        run: |
+          image="ghcr.io/lichtblau/ante:static-musl-$ANTE_COMMIT"
+          docker pull -q "$image"
+          cid="$(docker create "$image")"
+          docker cp "$cid:/ante" "$RUNNER_TEMP/ante"
+          docker cp "$cid:/minicoro.o" "$RUNNER_TEMP/minicoro.o"
+          docker rm "$cid"
+          "$RUNNER_TEMP/ante" --version
+
+      - name: Materialize the compiler's baked-in paths
+        run: |
+          sudo cp "$RUNNER_TEMP/minicoro.o" /minicoro.o
+          mkdir -p /home/runner/work/ante/ante
+          cp -r ante-compiler/stdlib /home/runner/work/ante/ante/stdlib
+
+      - name: Install the cc link shim (see the header comment)
+        run: |
+          mkdir -p "$RUNNER_TEMP/linkshim"
+          cat > "$RUNNER_TEMP/linkshim/cc" <<'EOF'
+          #!/bin/sh
+          # CI-only: the pinned ante ignores ANTE_LINK_ARGS, so append it here instead —
+          # after "$@", because a staticlib listed before the .o resolves nothing.
+          # Compile-only invocations pass through untouched. Word splitting is intended.
+          for a in "$@"; do
+              case "$a" in
+              -c | -E | -S) exec /usr/bin/cc "$@" ;;
+              esac
+          done
+          exec /usr/bin/cc "$@" ${ANTE_LINK_ARGS:-}
+          EOF
+          chmod +x "$RUNNER_TEMP/linkshim/cc"
+
+      - name: Build and test (the whole gate)
+        run: PATH="$RUNNER_TEMP/linkshim:$PATH" ANTE="$RUNNER_TEMP/ante" ./run.sh
