@@ -32,7 +32,7 @@ env:
   # The compiler commit. It also names the image tag (static-musl-$ANTE_COMMIT), so bumping
   # the compiler is this one line — but only to a commit whose release workflow published an
   # image, and mind that the stdlib checkout below moves with it.
-  ANTE_COMMIT: 7a2d863c49cf579f4554f49a0f5d17688b489dba
+  ANTE_COMMIT: edd9c203e07fb09f82a2b64de9ee46dd3acc2134
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
