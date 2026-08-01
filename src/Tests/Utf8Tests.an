@@ -1,4 +1,4 @@
-// The J1 UTF-8 lanes — TEST-ONLY (`Local.Tests.*`). JSON_PLAN §9.2.
+// The J1 UTF-8 lanes — TEST-ONLY (`AnteJson.Tests.*`). JSON_PLAN §9.2.
 //
 // `Utf8Strict.an` is 60 lines of integer comparisons, and every one of them is a place a library
 // goes quietly wrong. So it gets four independent attacks, none of which trusts the others:
@@ -18,16 +18,16 @@
 
 import Std.Vec.Vec, empty, push, len, clear, drop_vec   // drop_vec: the impl behind `Drop.drop`
 import Std.String.eq_string
-import Local.Tests.Runner.TestReport, check, check_i32, check_cases, section
-import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
+import AnteJson.Tests.Runner.TestReport, check, check_i32, check_cases, section
+import AnteJson.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
     corpus_write, line_ref
-import Local.Tests.Rand.Rand, rand_new, rand_below
-import Local.Tests.Text.parse_u64_range, push_decimal, push_string, push_ascii_byte, push_u32_le,
+import AnteJson.Tests.Rand.Rand, rand_new, rand_below
+import AnteJson.Tests.Text.parse_u64_range, push_decimal, push_string, push_ascii_byte, push_u32_le,
     field_end
-import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_from_string
-import Local.Util.Unicode.Utf8Strict.utf8s_validate, utf8s_encode, utf8s_scan_json_verbatim,
+import AnteJson.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_from_string
+import AnteJson.Util.Unicode.Utf8Strict.utf8s_validate, utf8s_encode, utf8s_scan_json_verbatim,
     scan_reason, scan_offset, sr_end, sr_quote, sr_backslash, sr_control, sr_invalid
-import Local.Util.Unicode.Utf8.utf8_chars, utf8_next, utf8_has_next
+import AnteJson.Util.Unicode.Utf8.utf8_chars, utf8_next, utf8_has_next
 
 export utf8_suite, utf8_corpus_verdicts, utf8_random_sweep
 

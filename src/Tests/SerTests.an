@@ -1,4 +1,4 @@
-// J5 — the serializer. TEST-ONLY (`Local.Tests.*`).
+// J5 — the serializer. TEST-ONLY (`AnteJson.Tests.*`).
 //
 // Three lanes, and the third is the one that matters.
 //
@@ -26,19 +26,19 @@
 
 import Std.Vec.Vec, empty, push, len, drop_vec
 import Std.String.eq_string
-import Local.Tests.Runner.TestReport, check, check_i32, check_str, check_cases, section
-import Local.Tests.Rand.Rand, copy_rand, rand_new, rand_next_u64, rand_below
-import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
+import AnteJson.Tests.Runner.TestReport, check, check_i32, check_str, check_cases, section
+import AnteJson.Tests.Rand.Rand, copy_rand, rand_new, rand_next_u64, rand_below
+import AnteJson.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
     line_ref, line_string, corpus_write, is_y_file
-import Local.Tests.Text.push_string, push_ascii_byte, u64_string
-import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_new, jd_free, jd_eq, err_kind,
+import AnteJson.Tests.Text.push_string, push_ascii_byte, u64_string
+import AnteJson.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_new, jd_free, jd_eq, err_kind,
     ek_depth, ek_not_serializable,
     jd_mk_null, jd_mk_bool, jd_mk_i64, jd_mk_u64, jd_mk_f64, jd_mk_str_bytes,
     jd_mk_arr, jd_mk_obj, jd_arr_push, jd_obj_push_id, jd_intern_bytes, f64_is_finite
-import Local.Json.Parse.parse_opts_default, jd_parse
-import Local.Json.Ser.jd_ser, jd_ser_pretty, jd_ser_ascii
-import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_from_string, bs_len, bs_get
-import Local.Util.Unicode.Utf8Strict.utf8s_encode
+import AnteJson.Json.Parse.parse_opts_default, jd_parse
+import AnteJson.Json.Ser.jd_ser, jd_ser_pretty, jd_ser_ascii
+import AnteJson.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_from_string, bs_len, bs_get
+import AnteJson.Util.Unicode.Utf8Strict.utf8s_encode
 
 export ser_suite, ser_roundtrip_sweep, ser_corpus
 

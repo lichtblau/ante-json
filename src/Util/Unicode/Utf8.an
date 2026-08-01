@@ -7,7 +7,7 @@
 // The bit tricks in `next_slow` become div/mod and `band` (I32); the two small
 // lead/trail validation tables are inlined as `Array 16 I32`.
 
-import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_is_empty, bs_get
+import AnteJson.Util.Bytes.ByteSlice, byteslice, bs_len, bs_is_empty, bs_get
 
 export
     Utf8Chars, utf8_chars, utf8_source, utf8_is_empty, utf8_len,

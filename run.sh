@@ -44,12 +44,12 @@ fail() {
 
 # 2 — the library/test firewall. Nothing in the compiler enforces this; this grep does. It is what
 #     keeps src/Json + src/Util liftable into an application tree as-is (JSON_PLAN §8.1).
-if grep -rn 'Local\.Tests' "$here/src/Json" "$here/src/Util"; then
-    fail "FIREWALL BREACH — library code imports Local.Tests (see the lines above).
+if grep -rn 'AnteJson\.Tests' "$here/src/Json" "$here/src/Util"; then
+    fail "FIREWALL BREACH — library code imports AnteJson.Tests (see the lines above).
   src/Json/** and src/Util/** must never depend on test-only modules; that is what lets the
   library be lifted out of this repo unchanged. Move the helper, or invert the dependency."
 fi
-echo "==> firewall: clean (no Local.Tests imports in src/Json, src/Util)"
+echo "==> firewall: clean (no AnteJson.Tests imports in src/Json, src/Util)"
 
 # 2b — ... and the firewall grep only proves nobody *wrote the import*. The lift rehearsal proves
 #      the library actually builds and runs with no src/Tests/ in the tree at all, which is the
@@ -91,7 +91,7 @@ ante_build "$here"
 
 # 9 — ... and CHECK THE BINARY EXISTS. `ante build` exits 0 even when its cc step fails, so this
 #     is the only thing standing between a broken build and a "passing" run of a stale binary.
-bin="$here/ante-json"
+bin="$here/AnteJson"
 [ -x "$bin" ] || fail "ante build produced no binary at $bin (it exits 0 even when cc fails — JSON_PLAN §10).
   Re-run and read the cc output above."
 
@@ -142,7 +142,7 @@ seed:    $seed
 count:   $fuzz_count
 why:     $msg
 mode:    $mode
-replay:  ./ante-json parse-one $stem.json      (build first: ./run.sh)
+replay:  ./AnteJson parse-one $stem.json      (build first: ./run.sh)
 regen:   ./run.sh fuzz $fuzz_count             (JSON_SEED=$seed — same seed, same cases)
 EOF
     echo "==> fuzz: FAILURE ($why) — $msg" >&2
@@ -348,5 +348,5 @@ fi
 
 # 11 — clean up; the binary and the generated C are build artifacts, not deliverables. A preserved
 #      fuzz failure is NOT an artifact: tests/fuzz-failures/ survives on purpose.
-rm -f "$here/ante-json" "$here/a.out.c"
+rm -f "$here/AnteJson" "$here/a.out.c"
 exit "$status"

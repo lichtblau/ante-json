@@ -6,7 +6,7 @@
 // which is exactly the development loop we want — `./run.sh` builds the library and runs every
 // lane against it in one step.
 //
-// Nothing under `src/Json/` or `src/Util/` may import `Local.Tests.*`, and this file must never
+// Nothing under `src/Json/` or `src/Util/` may import `AnteJson.Tests.*`, and this file must never
 // become a back door for it: the firewall grep in run.sh fails the build if it happens. That is
 // what keeps the library liftable into an application tree, whole and unedited (Appendix A).
 //
@@ -43,17 +43,17 @@ import Std.C
 import Std.Vec.Vec, len, push, empty, drop_vec
 import Std.String.eq_string
 import Std.C.exit
-import Local.Tests.Runner.TestReport, report_new, report_finish
-import Local.Tests.HelloTests.hello_suite
-import Local.Tests.Utf8Tests.utf8_suite, utf8_corpus_verdicts, utf8_random_sweep
-import Local.Tests.ValueTests.value_suite
-import Local.Tests.ParseTests.parse_suite, parse_file_verdict, parse_corpus_verdicts
-import Local.Tests.NumTests.num_suite
-import Local.Tests.SerTests.ser_suite, ser_roundtrip_sweep, ser_corpus
-import Local.Tests.Fuzz.fuzz_sweep, fuzz_extract
-import Local.Json.Parse.parse_opts_default
-import Local.Tests.Text.parse_u64
-import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes
+import AnteJson.Tests.Runner.TestReport, report_new, report_finish
+import AnteJson.Tests.HelloTests.hello_suite
+import AnteJson.Tests.Utf8Tests.utf8_suite, utf8_corpus_verdicts, utf8_random_sweep
+import AnteJson.Tests.ValueTests.value_suite
+import AnteJson.Tests.ParseTests.parse_suite, parse_file_verdict, parse_corpus_verdicts
+import AnteJson.Tests.NumTests.num_suite
+import AnteJson.Tests.SerTests.ser_suite, ser_roundtrip_sweep, ser_corpus
+import AnteJson.Tests.Fuzz.fuzz_sweep, fuzz_extract
+import AnteJson.Json.Parse.parse_opts_default
+import AnteJson.Tests.Text.parse_u64
+import AnteJson.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes
 
 // --- argv (see Std.Env.args, and pc's Backend/AppConfig.an) ------------------------------------
 ante_get_argc = extern "ante_get_argc": fn Unit -> I32

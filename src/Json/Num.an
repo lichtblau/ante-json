@@ -26,8 +26,8 @@
 // not fail the build — it would silently produce no binary.
 
 import Std.C.malloc, free
-import Local.Util.Bytes.ByteSlice, byteslice, bs_get
-import Local.Json.Value.JsonDoc, JsonErr, json_err, ek_number_range,
+import AnteJson.Util.Bytes.ByteSlice, byteslice, bs_get
+import AnteJson.Json.Value.JsonDoc, JsonErr, json_err, ek_number_range,
     jd_mk_i64, jd_mk_u64, jd_mk_f64, f64_is_finite
 
 export

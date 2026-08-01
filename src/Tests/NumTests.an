@@ -1,4 +1,4 @@
-// J4 — number semantics. TEST-ONLY (`Local.Tests.*`).
+// J4 — number semantics. TEST-ONLY (`AnteJson.Tests.*`).
 //
 // One lane, one file: every row of `tests/corpus/numbers.txt` is parsed as a document and its node
 // is compared **bit for bit** against the expected tag and payload word. Not `==` on doubles —
@@ -17,13 +17,13 @@
 //   * `ek_number_range` for a finite lexeme whose value is not finite (D4)
 
 import Std.Vec.Vec, empty, push, len, drop_vec
-import Local.Tests.Runner.TestReport, check, check_cases, section
-import Local.Tests.Corpus.corpus_lines, line_ref
-import Local.Tests.Text.parse_u64_range, field_end, u64_string
-import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, err_kind,
+import AnteJson.Tests.Runner.TestReport, check, check_cases, section
+import AnteJson.Tests.Corpus.corpus_lines, line_ref
+import AnteJson.Tests.Text.parse_u64_range, field_end, u64_string
+import AnteJson.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, err_kind,
     ek_number_range, jt_i64, jt_u64, jt_f64, jd_tag, jd_payload
-import Local.Json.Parse.parse_opts_default, jd_parse
-import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_from_string, bs_len, bs_get
+import AnteJson.Json.Parse.parse_opts_default, jd_parse
+import AnteJson.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_from_string, bs_len, bs_get
 
 export num_suite
 

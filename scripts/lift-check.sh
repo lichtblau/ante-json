@@ -4,7 +4,7 @@
 #     ./scripts/lift-check.sh          # run.sh runs this on every build
 #
 # JSON_PLAN Appendix A says `src/Json/` and `src/Util/` drop into a larger Ante application tree
-# unchanged. That claim is cheap to make and easy to break: one `import Local.Tests.Runner` in a
+# unchanged. That claim is cheap to make and easy to break: one `import AnteJson.Tests.Runner` in a
 # library file, one test-only helper leaking into `Ser.an`, and the library only builds *here*,
 # next to its own test suite. Nothing in the compiler stops it — the firewall grep in run.sh is
 # one guard, and this is the other, stronger one.
@@ -30,7 +30,10 @@ mkdir -p "$work/src/Json" "$work/src/Util/Unicode"
 for f in "$here"/src/Json/*.an; do ln -s "$f" "$work/src/Json/$(basename "$f")"; done
 for f in "$here"/src/Util/*.an; do ln -s "$f" "$work/src/Util/$(basename "$f")"; done
 for f in "$here"/src/Util/Unicode/*.an; do ln -s "$f" "$work/src/Util/Unicode/$(basename "$f")"; done
-echo 'name = "lift-check"' > "$work/ante.toml"
+# The lifted library files import their own crate as `AnteJson.*` (an Ante crate must be referenced
+# by an Uppercase name — there is no longer a universal `Local`), so the consumer project that
+# hosts them has to be named `AnteJson` too, or those internal imports would not resolve.
+echo 'name = "AnteJson"' > "$work/ante.toml"
 
 # The consumer: one parse -> inspect -> build -> serialize -> free round trip. Nothing exotic — the
 # point is that this is all a consumer needs to know, and that none of it reaches for a test module.
@@ -38,12 +41,12 @@ cat > "$work/src/main.an" <<'ANTE'
 // A consumer of ante-json, in a project that has never heard of its test suite.
 import Std.Vec.Vec, empty, push, len, drop_vec
 import Std.C.exit
-import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, jd_new, err_kind, err_offset,
+import AnteJson.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, jd_new, err_kind, err_offset,
     jt_obj, jt_i64, jd_tag, jd_obj_get, jd_as_i64, jd_str,
     jd_mk_obj, jd_mk_i64, jd_mk_str, jd_obj_push, jd_eq
-import Local.Json.Parse.parse_opts_default, jd_parse
-import Local.Json.Ser.jd_ser, jd_ser_pretty
-import Local.Util.Bytes.ByteSlice, bs_from_string
+import AnteJson.Json.Parse.parse_opts_default, jd_parse
+import AnteJson.Json.Ser.jd_ser, jd_ser_pretty
+import AnteJson.Util.Bytes.ByteSlice, bs_from_string
 
 fail (msg: String): Unit =
     print "lift-check: "
@@ -107,12 +110,12 @@ export ANTE_LINK_ARGS="$shim -lpthread -ldl -lm"
 
 ante_build "$work"
 # `ante build` exits 0 even when its cc step fails (AGENTS.md) — so check the binary, not the code.
-[ -x "$work/lift-check" ] || {
+[ -x "$work/AnteJson" ] || {
     echo "lift-check: FAILED — the library did not build outside this repo (no binary produced)." >&2
     echo "  Most likely a library file now imports something from src/Tests/, or a helper the" >&2
     echo "  library needs still lives there. That breaks JSON_PLAN Appendix A." >&2
     exit 1
 }
 
-"$work/lift-check"
+"$work/AnteJson"
 echo "==> lift rehearsal: the library builds and runs in a bare project (no src/Tests/)"

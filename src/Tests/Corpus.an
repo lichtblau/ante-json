@@ -1,4 +1,4 @@
-// Corpus plumbing — TEST-ONLY (`Local.Tests.*`; the firewall in run.sh keeps `src/Json/**` and
+// Corpus plumbing — TEST-ONLY (`AnteJson.Tests.*`; the firewall in run.sh keeps `src/Json/**` and
 // `src/Util/**` from ever importing this).
 //
 // This module owns the *file-reading* half of the shim, and that split is deliberate: the library
@@ -12,7 +12,7 @@
 
 import Std.C.malloc, free, memcpy
 import Std.Vec.Vec, empty, push, len   // types AND methods come in by name (JSON_PLAN §10)
-import Local.Util.Bytes.ByteSlice, byteslice, bs_from_string, bs_len, bs_get
+import AnteJson.Util.Bytes.ByteSlice, byteslice, bs_from_string, bs_len, bs_get
 
 export
     CorpusFile, copy_corpusfile, corpus_load, corpus_free, corpus_bytes,

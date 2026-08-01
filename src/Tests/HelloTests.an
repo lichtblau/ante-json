@@ -18,12 +18,12 @@
 
 import Std.Vec.Vec, len, drop_vec   // drop_vec BY NAME, or `Drop.drop` on a Vec finds no impl
 import Std.String.eq_string
-import Local.Tests.Runner.TestReport, check, check_i32, check_usz, check_str, section
-import Local.Tests.Corpus.CorpusFile, corpus_load, corpus_free, corpus_ok, corpus_len,
+import AnteJson.Tests.Runner.TestReport, check, check_i32, check_usz, check_str, section
+import AnteJson.Tests.Corpus.CorpusFile, corpus_load, corpus_free, corpus_ok, corpus_len,
     corpus_byte, corpus_lines
-import Local.Tests.Rand.rand_new, rand_next_u64
-import Local.Json.Num.F64Parse, num_f64_from_bytes, num_f64_to_string
-import Local.Util.Bytes.bs_from_string
+import AnteJson.Tests.Rand.rand_new, rand_next_u64
+import AnteJson.Json.Num.F64Parse, num_f64_from_bytes, num_f64_to_string
+import AnteJson.Util.Bytes.bs_from_string
 
 export hello_suite
 

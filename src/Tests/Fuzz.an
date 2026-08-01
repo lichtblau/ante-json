@@ -1,4 +1,4 @@
-// The fuzz lane's mutator (J7) — TEST-ONLY (`Local.Tests.*`), and the last thing in this repo that
+// The fuzz lane's mutator (J7) — TEST-ONLY (`AnteJson.Tests.*`), and the last thing in this repo that
 // used to be Python (`tests/fuzz.py`, deleted; git history keeps it).
 //
 //     ./run.sh fuzz 10000            # the usual way in
@@ -48,13 +48,13 @@
 // the preserved *case file* was always the artifact, and it replays regardless (J7 Task 3).
 
 import Std.Vec.Vec, empty, push, len, drop_vec
-import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_byte, bs_prefix, copy_byteslice
-import Local.Tests.Rand.Rand, rand_new, rand_below
-import Local.Tests.Corpus.corpus_load, corpus_free, corpus_bytes, corpus_ok, corpus_len,
+import AnteJson.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_byte, bs_prefix, copy_byteslice
+import AnteJson.Tests.Rand.Rand, rand_new, rand_below
+import AnteJson.Tests.Corpus.corpus_load, corpus_free, corpus_bytes, corpus_ok, corpus_len,
     corpus_lines, corpus_write, line_ref, line_string, is_y_file
-import Local.Tests.Text.push_decimal, push_string, push_ascii_byte, push_u32_le, u64_string
-import Local.Tests.ParseTests.parse_file_verdict
-import Local.Json.Parse.parse_opts_default
+import AnteJson.Tests.Text.push_decimal, push_string, push_ascii_byte, push_u32_le, u64_string
+import AnteJson.Tests.ParseTests.parse_file_verdict
+import AnteJson.Json.Parse.parse_opts_default
 
 export fuzz_sweep, fuzz_extract
 

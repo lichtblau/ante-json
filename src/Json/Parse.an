@@ -22,20 +22,20 @@
 //
 // Numbers: this file owns the number *token grammar* (so every `n_number_*` file rejects here)
 // and nothing else about numbers. `lex_number` produces a `NumTok` — a span into the input plus
-// saw-minus and saw-frac-or-exp — and `Local.Json.Num.num_value` turns it into a node. Which of
+// saw-minus and saw-frac-or-exp — and `AnteJson.Json.Num.num_value` turns it into a node. Which of
 // the three number tags a lexeme earns is entirely that file's business (J4, D2/D4).
 
 import Std.Vec.Vec, empty, push, len, clear, reserve, drop_vec
 import Std.C.memcpy
-import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_len, bs_get
-import Local.Util.Unicode.Utf8Strict.utf8s_scan_json_verbatim, utf8s_encode,
+import AnteJson.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_len, bs_get
+import AnteJson.Util.Unicode.Utf8Strict.utf8s_scan_json_verbatim, utf8s_encode,
     scan_reason, scan_offset, sr_end, sr_quote, sr_backslash, sr_control, sr_invalid
-import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, json_err, jd_new,
+import AnteJson.Json.Value.JsonDoc, JsonErr, drop_jsondoc, json_err, jd_new,
     ek_utf8, ek_bom, ek_unexpected_byte, ek_unexpected_eof, ek_bad_escape, ek_lone_surrogate,
     ek_control_char, ek_bad_number, ek_depth, ek_trailing, ek_dup_key,
     jd_mk_null, jd_mk_bool, jd_mk_arr, jd_mk_obj, jd_arr_push,
     jd_intern_bytes, jd_mk_str_bytes, jd_obj_push_id, jd_obj_has_key
-import Local.Json.Num.NumTok, copy_numtok, num_value
+import AnteJson.Json.Num.NumTok, copy_numtok, num_value
 
 export
     ParseOpts, copy_parseopts, parse_opts_default, parse_opts,

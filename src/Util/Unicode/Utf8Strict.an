@@ -1,7 +1,7 @@
 // The STRICT UTF-8 validator (JSON_PLAN §4) — ours, new, and the reason this project has a
 // Unicode layer at all.
 //
-// It sits beside the vendored *replacing* decoder (`Local.Util.Unicode.Utf8`) rather than inside
+// It sits beside the vendored *replacing* decoder (`AnteJson.Util.Unicode.Utf8`) rather than inside
 // `Json/` on purpose: it is a general-purpose validator, tested to destruction on its own terms
 // in J1, independent of any JSON code — and written to be upstreamable on the same terms as its
 // neighbour.
@@ -45,7 +45,7 @@
 // `\uXXXX` -> `utf8s_encode` (JSON_PLAN §4).
 
 import Std.Vec.Vec, push
-import Local.Util.Bytes.ByteSlice, bs_len, bs_get
+import AnteJson.Util.Bytes.ByteSlice, bs_len, bs_get
 
 export
     utf8s_validate, utf8s_seq_len, utf8s_encode,

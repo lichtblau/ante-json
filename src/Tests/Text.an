@@ -1,4 +1,4 @@
-// Small text/byte helpers for the test lanes — TEST-ONLY (`Local.Tests.*`).
+// Small text/byte helpers for the test lanes — TEST-ONLY (`AnteJson.Tests.*`).
 //
 // Nothing here is clever; it exists because the lanes have to *emit* and *parse* plain text
 // (verdict files, expectation sidecars, `numbers.txt` in J4) and Ante's stdlib is deliberately
@@ -10,7 +10,7 @@
 
 import Std.Vec.Vec, empty, push, len, drop_vec
 import Std.C.malloc, memcpy
-import Local.Util.Bytes.ByteSlice, bs_len, bs_get, bs_byte, bs_from_string
+import AnteJson.Util.Bytes.ByteSlice, bs_len, bs_get, bs_byte, bs_from_string
 
 export parse_u64_range, parse_u64, push_decimal, push_string, push_ascii_byte, push_u32_le,
     field_end, u64_string

@@ -1,4 +1,4 @@
-// A seeded 64-bit PRNG — TEST-ONLY (`Local.Tests.*`), and it stays that way.
+// A seeded 64-bit PRNG — TEST-ONLY (`AnteJson.Tests.*`), and it stays that way.
 //
 // The property lanes need random docs (J5) and ~10^6 random byte strings (J1's UTF-8
 // differential), reproducibly: every failing run prints its seed, and replaying that seed

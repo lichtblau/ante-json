@@ -1,4 +1,4 @@
-// The assert/report helpers every lane reports through — TEST-ONLY (`Local.Tests.*`).
+// The assert/report helpers every lane reports through — TEST-ONLY (`AnteJson.Tests.*`).
 //
 // Deliberately tiny and dependency-free. A lane threads one `TestReport` through its checks and
 // `report_finish` decides the process exit status, because the only thing run.sh trusts is the

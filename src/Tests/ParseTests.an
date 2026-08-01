@@ -1,4 +1,4 @@
-// J3 — the parser. TEST-ONLY (`Local.Tests.*`).
+// J3 — the parser. TEST-ONLY (`AnteJson.Tests.*`).
 //
 // Two lanes, and they answer different questions.
 //
@@ -17,17 +17,17 @@
 
 import Std.Vec.Vec, empty, push, len, drop_vec
 import Std.String.eq_string
-import Local.Tests.Runner.TestReport, check, check_i32, check_usz, check_cases, section
-import Local.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
+import AnteJson.Tests.Runner.TestReport, check, check_i32, check_usz, check_cases, section
+import AnteJson.Tests.Corpus.corpus_load, corpus_free, corpus_ok, corpus_bytes, corpus_lines,
     line_ref, line_string, corpus_write
-import Local.Tests.Text.push_ascii_byte, push_string, push_decimal, parse_u64_range, field_end
-import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, json_err, err_kind, err_offset,
+import AnteJson.Tests.Text.push_ascii_byte, push_string, push_decimal, parse_u64_range, field_end
+import AnteJson.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_free, json_err, err_kind, err_offset,
     ek_none, ek_utf8, ek_bom, ek_unexpected_byte, ek_unexpected_eof, ek_bad_escape,
     ek_lone_surrogate, ek_control_char, ek_bad_number, ek_number_range, ek_depth, ek_trailing,
     ek_dup_key,
     jd_tag, jd_arr_len, jd_obj_len, jt_arr, jt_obj, jt_str, jd_str, jd_arr_get
-import Local.Json.Parse.ParseOpts, copy_parseopts, parse_opts_default, parse_opts, jd_parse
-import Local.Util.Bytes.ByteSlice, byteslice, bs_from_string, bs_len, bs_get
+import AnteJson.Json.Parse.ParseOpts, copy_parseopts, parse_opts_default, parse_opts, jd_parse
+import AnteJson.Util.Bytes.ByteSlice, byteslice, bs_from_string, bs_len, bs_get
 
 export parse_suite, parse_file_verdict, parse_corpus_verdicts
 

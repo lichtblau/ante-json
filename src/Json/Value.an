@@ -28,8 +28,8 @@
 
 import Std.Vec.Vec, empty, push, len, drop_vec
 import Std.C.malloc, memcpy
-import Local.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_from_string
-import Local.Util.Unicode.Utf8Strict.utf8s_validate
+import AnteJson.Util.Bytes.ByteSlice, byteslice, bs_len, bs_get, bs_from_string
+import AnteJson.Util.Unicode.Utf8Strict.utf8s_validate
 
 export
     JsonDoc, JsonNode, JsonErr, copy_jsonnode, drop_jsonnode, copy_jsonerr, drop_jsondoc,

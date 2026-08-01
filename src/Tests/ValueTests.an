@@ -1,4 +1,4 @@
-// J2 — the DOM. TEST-ONLY (`Local.Tests.*`).
+// J2 — the DOM. TEST-ONLY (`AnteJson.Tests.*`).
 //
 // Two things are being tested here, and they are different in kind.
 //
@@ -16,16 +16,16 @@
 
 import Std.Vec.Vec, empty, push, len, drop_vec
 import Std.String.eq_string
-import Local.Tests.Runner.TestReport, check, check_i32, check_usz, check_cases, section
-import Local.Tests.Text.push_ascii_byte
-import Local.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_new, jd_free, jd_len,
+import AnteJson.Tests.Runner.TestReport, check, check_i32, check_usz, check_cases, section
+import AnteJson.Tests.Text.push_ascii_byte
+import AnteJson.Json.Value.JsonDoc, JsonErr, drop_jsondoc, jd_new, jd_free, jd_len,
     jt_null, jt_bool, jt_i64, jt_u64, jt_f64, jt_str, jt_arr, jt_obj,
     ek_utf8, ek_not_serializable, err_kind,
     jd_mk_null, jd_mk_bool, jd_mk_i64, jd_mk_u64, jd_mk_f64, jd_mk_str, jd_mk_arr, jd_mk_obj,
     jd_arr_push, jd_obj_push, jd_tag, jd_as_bool, jd_as_i64, jd_as_u64, jd_as_f64, jd_num_as_f64,
     jd_str, jd_arr_len, jd_arr_get, jd_obj_len, jd_obj_key, jd_obj_val, jd_obj_get,
     jd_eq, jsonerr_line_col, f64_is_finite
-import Local.Util.Bytes.byteslice, bs_from_string
+import AnteJson.Util.Bytes.byteslice, bs_from_string
 
 export value_suite
 

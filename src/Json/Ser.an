@@ -25,13 +25,13 @@
 
 import Std.Vec.Vec, empty, push, len, reserve, drop_vec
 import Std.C.malloc, memcpy
-import Local.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_len, bs_get, bs_from_string
-import Local.Util.Unicode.Utf8.Utf8Chars, utf8_chars, utf8_next, utf8_offset
-import Local.Json.Value.JsonDoc, JsonErr, copy_jsonerr, json_err, ek_depth, ek_not_serializable,
+import AnteJson.Util.Bytes.ByteSlice, copy_byteslice, byteslice, bs_len, bs_get, bs_from_string
+import AnteJson.Util.Unicode.Utf8.Utf8Chars, utf8_chars, utf8_next, utf8_offset
+import AnteJson.Json.Value.JsonDoc, JsonErr, copy_jsonerr, json_err, ek_depth, ek_not_serializable,
     jt_null, jt_bool, jt_i64, jt_u64, jt_f64, jt_str, jt_arr, jt_obj,
     jd_tag, jd_as_bool, jd_as_i64, jd_as_u64, jd_as_f64, jd_str,
     jd_arr_len, jd_arr_get, jd_obj_len, jd_obj_key, jd_obj_val, f64_is_finite
-import Local.Json.Num.num_f64_to_string
+import AnteJson.Json.Num.num_f64_to_string
 
 export
     SerOpts, copy_seropts, ser_opts_default, ser_opts,

@@ -2,8 +2,9 @@ docs/
 AGENTS.md
 
 # Build artifacts. `ante build` drops the binary and its generated C at the repo root; run.sh
-# removes both, but a bare `ante build` will not.
-/ante-json
+# removes both, but a bare `ante build` will not. The binary is named after the crate (ante.toml
+# `name`, now `AnteJson`) since the compiler no longer supports a separate output name.
+/AnteJson
 /a.out.c
 build.log
 
