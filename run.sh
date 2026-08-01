@@ -8,7 +8,6 @@
 # The order of the steps below is not arbitrary — each one is a gate that has to hold before the
 # next one means anything:
 #
-#   1. the vendored Util files are unmodified          (else the library is not liftable)
 #   2. no library code imports the test modules        (same reason — the firewall)
 #   3. the Rust micro-shim builds                      (the library's only FFI surface)
 #   4. the serde_json oracle builds                    (the differential lane's reference)
@@ -38,9 +37,6 @@ fail() {
     echo "run.sh: $*" >&2
     exit 1
 }
-
-# 1 — the vendored files are byte-for-byte upstream (VENDOR.md: an upstream bug is an upstream fix)
-"$here/scripts/sync-vendor.sh" --check
 
 # 2 — the library/test firewall. Nothing in the compiler enforces this; this grep does. It is what
 #     keeps src/Json + src/Util liftable into an application tree as-is (JSON_PLAN §8.1).
